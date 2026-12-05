@@ -13,7 +13,8 @@ import { basename, join } from "node:path"
 
 import { makePrimaryEbook, rescanItem } from "./abs.mjs"
 import { config } from "./config.mjs"
-import { buildReadaloud, readaloudPathFor, readExistingSync, sourceFingerprint } from "./pipeline.mjs"
+import { buildInChildProcess } from "./build-process.mjs"
+import { readaloudPathFor, readExistingSync, sourceFingerprint } from "./pipeline.mjs"
 
 const KEEP_FINISHED = 200
 export const PRIORITY = { auto: 0, top: 1, manual: 2 }
@@ -187,7 +188,8 @@ async function runJob(job) {
       }
     }
 
-    const result = await buildReadaloud({
+    // in a child process, so the server keeps answering while the CPU is busy
+    const result = await buildInChildProcess({
       ...book,
       outputPath: job.outputPath,
       workDir: join(config.dataDir, "work", job.itemId),
