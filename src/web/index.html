@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Read-along queue</title>
+<style>
+  :root {
+    --bg: #1b1b1b; --card: #232323; --line: #333; --text: #e8e6e1; --muted: #9a978f;
+    --accent: #c9a640; --ok: #6fbf73; --warn: #e0a33a; --bad: #e46a5e; --chip: #2c2c2c;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #f4f3ef; --card: #fff; --line: #e3e1da; --text: #232323; --muted: #6b6963; --chip: #ecebe6; --accent: #9a7a1c; --ok: #3b7d3e; --warn: #9a5f08; --bad: #b23a2e; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 16px; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0; flex: 1; }
+  .muted { color: var(--muted); font-size: 13px; }
+  button { font: inherit; color: var(--text); background: var(--chip); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  button:disabled { opacity: .5; cursor: default; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; margin-bottom: 14px; }
+  .sec { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; font-size: 13px; color: var(--muted); }
+  .row { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-top: 1px solid var(--line); }
+  .cover { width: 36px; height: 52px; border-radius: 4px; object-fit: cover; background: var(--chip); flex: none; }
+  .info { flex: 1; min-width: 0; }
+  .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { font-size: 13px; color: var(--muted); }
+  .badge { font-size: 12px; padding: 2px 8px; border-radius: 6px; white-space: nowrap; background: var(--chip); }
+  .badge.ok { color: var(--ok); } .badge.warn { color: var(--warn); } .badge.bad { color: var(--bad); }
+  .icon { background: none; border: none; padding: 6px; font-size: 18px; line-height: 1; color: var(--muted); }
+  .icon:hover { color: var(--text); }
+  .bar { height: 5px; background: var(--chip); border-radius: 3px; margin-top: 6px; overflow: hidden; }
+  .bar > div { height: 100%; background: var(--accent); transition: width .5s; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+  .chip { border-radius: 20px; padding: 3px 12px; font-size: 13px; }
+  .chip.on { border-color: var(--accent); color: var(--accent); }
+  .empty { padding: 10px 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
+  .error { color: var(--bad); font-size: 14px; margin: 8px 0; }
+  form { max-width: 320px; margin: 15vh auto; display: grid; gap: 10px; }
+  input { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+  .toggle { cursor: pointer; user-select: none; }
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+const TOKENS_KEY = "readaloud-tokens"
+const STAGES = { audio: "reading audio", emissions: "listening to the audio", align: "aligning", write: "writing the epub" }
+let tokens = JSON.parse(localStorage.getItem(TOKENS_KEY) || "null")
+let data = null
+let library = "all"
+let showReady = false
+let busy = false
+let error = null
+let pollTimer = null
+
+const $app = document.getElementById("app")
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c])
+
+function ago(iso) {
+  if (!iso) return ""
+  const s = (Date.now() - Date.parse(iso)) / 1000
+  if (s < 0) return "in " + duration(-s)
+  if (s < 60) return "just now"
+  if (s < 3600) return Math.round(s / 60) + " min ago"
+  if (s < 86400) return Math.round(s / 3600) + " h ago"
+  const d = Math.round(s / 86400)
+  return d === 1 ? "yesterday" : d + " days ago"
+}
+function duration(s) {
+  const m = Math.max(1, Math.round(s / 60))
+  return m < 60 ? m + " min" : Math.floor(m / 60) + " h " + (m % 60) + " min"
+}
+
+function saveTokens(t) {
+  tokens = t
+  if (t) localStorage.setItem(TOKENS_KEY, JSON.stringify(t))
+  else localStorage.removeItem(TOKENS_KEY)
+}
+
+async function api(method, path, body, retried) {
+  const res = await fetch(path, {
+    method,
+    headers: { "Content-Type": "application/json", ...(tokens ? { Authorization: "Bearer " + tokens.accessToken } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  if (res.status === 401 && !retried && tokens?.refreshToken) {
+    // the access token expired: trade the refresh token for a new one, once
+    const r = await fetch("/auth/refresh", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ refreshToken: tokens.refreshToken }) })
+    if (r.ok) {
+      const t = await r.json()
+      saveTokens({ accessToken: t.accessToken, refreshToken: t.refreshToken || tokens.refreshToken })
+      return api(method, path, body, true)
+    }
+  }
+  if (res.status === 401) {
+    saveTokens(null)
+    render()
+    throw new Error("signed out")
+  }
+  const json = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(json.error || res.statusText)
+  return json
+}
+
+async function load() {
+  clearTimeout(pollTimer)
+  try {
+    data = await api("GET", "/watch")
+    error = null
+  } catch (e) {
+    if (!tokens) return
+    error = e.message
+  }
+  render()
+  // quick refresh while something is happening, slow otherwise
+  const active = data && (data.running || data.scanning)
+  pollTimer = setTimeout(load, active ? 10_000 : 60_000)
+}
+
+async function act(method, path, body) {
+  if (busy) return
+  busy = true
+  render()
+  try {
+    data = { ...data, ...(await api(method, path, body)) }
+    error = null
+  } catch (e) {
+    error = e.message
+  } finally {
+    busy = false
+  }
+  load()
+}
+
+function renderLogin(message) {
+  $app.innerHTML = `
+    <form id="login">
+      <h1>Read-along queue</h1>
+      <div class="muted">Sign in with your Audiobookshelf account.</div>
+      <input name="username" placeholder="Username" autocomplete="username" required>
+      <input name="password" type="password" placeholder="Password" autocomplete="current-password">
+      <button type="submit">Sign in</button>
+      ${message ? `<div class="error">${esc(message)}</div>` : ""}
+    </form>`
+  document.getElementById("login").onsubmit = async (e) => {
+    e.preventDefault()
+    const f = new FormData(e.target)
+    try {
+      const res = await fetch("/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: f.get("username"), password: f.get("password") }) })
+      const json = await res.json()
+      if (!res.ok) return renderLogin(json.error || "Sign-in failed")
+      saveTokens({ accessToken: json.accessToken, refreshToken: json.refreshToken })
+      load()
+    } catch (err) {
+      renderLogin(err.message)
+    }
+  }
+}
+
+const cover = (id) => `<img class="cover" loading="lazy" alt="" src="/watch/${encodeURIComponent(id)}/cover?token=${encodeURIComponent(tokens.accessToken)}" onerror="this.style.visibility='hidden'">`
+const btn = (label, action, title) => (data.canEdit ? `<button class="icon" title="${esc(title)}" aria-label="${esc(title)}" data-act="${esc(action)}" ${busy ? "disabled" : ""}>${label}</button>` : "")
+const meta = (b, extra) => [b.author, b.libraryName, ...extra].filter(Boolean).map(esc).join(" · ")
+const inLibrary = (b) => library === "all" || b.libraryName === library
+
+function row(b, { sub, badge, actions = "" }) {
+  return `<div class="row">${cover(b.itemId)}<div class="info"><div class="title">${esc(b.title)}</div><div class="sub">${sub}</div></div>${badge || ""}${actions}</div>`
+}
+
+function section(title, rows, empty, right = "") {
+  return `<div class="card"><div class="sec"><span>${title}</span>${right}</div>${rows.length ? rows.join("") : `<div class="empty">${empty}</div>`}</div>`
+}
+
+function render() {
+  if (!tokens) return renderLogin()
+  if (!data) {
+    $app.innerHTML = `<p class="muted">Loading…</p>${error ? `<div class="error">${esc(error)}</div>` : ""}`
+    return
+  }
+
+  const libraries = [...new Set([...data.items, ...data.queue, ...data.skipped].map((b) => b.libraryName).filter(Boolean))].sort()
+  const r = data.running
+  const queue = data.queue.filter(inLibrary)
+  const attention = data.items.filter((b) => ["failed", "cancelled", "unsupported", "error"].includes(b.state) && inLibrary(b))
+  const ready = data.items.filter((b) => b.state === "ready" && inLibrary(b))
+  const skipped = [...data.items.filter((b) => b.state === "skipped"), ...data.skipped].filter(inLibrary)
+
+  const status = !data.watching
+    ? "The watcher is off (it needs ABS_API_KEY)"
+    : data.scanning
+      ? "Checking recently played books…"
+      : `Checked ${ago(data.lastScanAt) || "not yet"}${data.nextScanAt ? " · next " + ago(data.nextScanAt) : ""}`
+
+  const building = r && inLibrary(r)
+    ? `<div class="row">${cover(r.itemId)}<div class="info"><div class="title">${esc(r.title)}</div>
+        <div class="sub">${meta(r, [(STAGES[r.stage] || "starting") + ", " + Math.round(r.progress * 100) + "%", r.secondsLeft != null ? "about " + duration(r.secondsLeft) + " left" : null])}</div>
+        <div class="bar"><div style="width:${Math.round(r.progress * 100)}%"></div></div></div>
+        ${btn("✕", "cancel:" + r.jobId, "Cancel this build")}</div>`
+    : ""
+
+  $app.innerHTML = `
+    <header>
+      <h1>Read-along queue</h1>
+      <span class="muted">${esc(status)}</span>
+      ${data.canEdit && data.watching ? `<button data-act="scan" ${busy || data.scanning ? "disabled" : ""}>Check now</button>` : ""}
+      <button class="chip" data-act="logout">Sign out</button>
+    </header>
+    ${data.lastScanError ? `<div class="error">Last check failed: ${esc(data.lastScanError)}</div>` : ""}
+    ${error ? `<div class="error">${esc(error)}</div>` : ""}
+    ${libraries.length > 1 ? `<div class="chips">${["all", ...libraries].map((l) => `<button class="chip ${l === library ? "on" : ""}" data-lib="${esc(l)}">${l === "all" ? "All" : esc(l)}</button>`).join("")}</div>` : ""}
+    ${building ? section("Now building", [building], "") : ""}
+    ${section(`Up next${queue.length ? " · " + queue.length : ""}`, queue.map((b, i) =>
+      row(b, {
+        sub: meta(b, [b.source === "auto" ? (b.lastPlayedAt ? "played " + ago(b.lastPlayedAt) : null) : "asked for by " + (b.requestedBy || "someone"), b.force ? "rebuild" : null]),
+        actions: (i > 0 ? btn("⤒", "top:" + b.itemId, "Build this next") : "") + (b.watched ? btn("⊘", "skip:" + b.itemId, "Skip this book") : btn("✕", "cancel:" + b.jobId, "Remove from the queue")),
+      })), r ? "Nothing else waiting." : data.watching && !attention.length && ready.length ? "Nothing waiting: every recently played book has a read-along." : "Nothing waiting.")}
+    ${attention.length ? section("Needs attention", attention.map((b) =>
+      row(b, {
+        sub: meta(b, [b.reason]),
+        badge: `<span class="badge ${b.state === "unsupported" ? "warn" : "bad"}">${{ unsupported: "Can't build", failed: "Failed", cancelled: "Cancelled", error: "Couldn't check" }[b.state]}</span>`,
+        actions: (b.state === "unsupported" || b.state === "error" ? "" : btn("↻", "retry:" + b.itemId, "Try again")) + btn("⊘", "skip:" + b.itemId, "Skip this book"),
+      })), "") : ""}
+    ${section("Ready", showReady ? ready.map((b) =>
+      row(b, {
+        sub: meta(b, [b.builtAt ? "built " + ago(b.builtAt) : null, b.sentences ? b.sentences.toLocaleString() + " sentences" : null]),
+        badge: `<span class="badge ok">Ready</span>`,
+        actions: btn("↻", "rebuild:" + b.itemId, "Build it again"),
+      })) : [], ready.length === 0 ? "None of the recently played books has a read-along yet." : showReady ? "" : `${ready.length} recently played book${ready.length === 1 ? "" : "s"} with a read-along`,
+      ready.length ? `<span class="toggle" data-act="toggle-ready">${showReady ? "Hide" : "Show"} ▾</span>` : "")}
+    ${skipped.length ? section("Skipped", skipped.map((b) =>
+      row(b, { sub: meta(b, ["skipped " + ago(b.skippedAt)]), actions: btn("↺", "unskip:" + b.itemId, "Stop skipping") })), "") : ""}
+  `
+}
+
+$app.addEventListener("click", (e) => {
+  const lib = e.target.closest("[data-lib]")
+  if (lib) { library = lib.dataset.lib; return render() }
+  const el = e.target.closest("[data-act]")
+  if (!el || el.disabled) return
+  const [action, id] = el.dataset.act.split(":")
+  const enc = encodeURIComponent(id || "")
+  if (action === "logout") { saveTokens(null); data = null; return render() }
+  if (action === "toggle-ready") { showReady = !showReady; return render() }
+  if (action === "scan") return act("POST", "/watch/scan")
+  if (action === "top") return act("PATCH", "/watch/" + enc, { top: true })
+  if (action === "skip") return act("PATCH", "/watch/" + enc, { skip: true })
+  if (action === "unskip") return act("PATCH", "/watch/" + enc, { skip: false })
+  if (action === "retry") return act("POST", "/watch/" + enc + "/retry")
+  if (action === "rebuild") return act("POST", "/watch/" + enc + "/rebuild")
+  if (action === "cancel" && confirm("Cancel this build?")) return act("DELETE", "/jobs/" + enc)
+})
+
+render()
+if (tokens) load()
+</script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+{
+  "name": "readaloud-worker",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Builds read-along sync maps for Audiobookshelf using Storyteller's alignment library",
+  "license": "GPL-3.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "build-one": "node src/cli.mjs",
+    "phase0": "node src/phase0.mjs"
+  },
+  "dependencies": {
+    "@storyteller/align": "0.2.18",
+    "@storyteller/epub": "^1.1.1",
+    "undici": "^7.16.0"
+  }
+}

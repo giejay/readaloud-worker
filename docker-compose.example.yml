@@ -1,0 +1,36 @@
+# Add this next to your audiobookshelf service. The worker needs to see the
+# same book folders as Audiobookshelf, read-write, because it writes
+# "<book>.readaloud.epub" next to each book.
+
+services:
+  readaloud-worker:
+    image: ghcr.io/giejay/readaloud-worker:latest   # or build: . to build it yourself
+    container_name: readaloud-worker
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      # how this container reaches Audiobookshelf
+      ABS_URL: http://audiobookshelf:80
+      # Not needed when both containers mount the books at the same path.
+      # Otherwise: Audiobookshelf path => path in this container, ";"-separated.
+      # PATH_MAP: /books=/library
+      # Recommended: an admin API key (Audiobookshelf Settings > API Keys, not a
+      # login token, which expires). With it the worker rescans the book and
+      # makes the read-along its primary ebook, so the app can download it.
+      ABS_API_KEY: ""
+      # MAKE_PRIMARY: "false"     # keep the original epub as the primary ebook
+      DEFAULT_LANGUAGE: en        # used when the book has no language set
+      # CTC_MODEL: quartznet15x5
+      # The watcher (needs ABS_API_KEY): keeps a read-along for every book the
+      # API key's user has in progress. The queue page is at http://<host>:8090/
+      # WATCH_INTERVAL: 15        # minutes between checks, 0 turns it off
+      # WATCH_LIMIT: 25           # how many recently played books to look at
+      # WATCH_LIBRARIES: ""       # comma-separated library names or ids; empty = all
+    volumes:
+      # the same host folder Audiobookshelf mounts at /books, at the same path, read-write
+      - /media/books:/books:rw
+      - ./readaloud/data:/data
+      - ./readaloud/models:/root/.local/share/ghost-story
+    # one book uses every core it gets; cap it so the rest of the host stays responsive
+    cpus: 6
