@@ -108,6 +108,9 @@ export async function enqueue(book, { force = false, requestedBy, source = "manu
     return { job: active, created: false }
   }
 
+  // every job records the files it starts from (also those asked for from the
+  // app), so the watcher can tell when the EPUB or audio changed since
+  fingerprint ??= await sourceFingerprint(book.epubPath, book.tracks).catch(() => null)
   const job = {
     id: randomUUID(),
     itemId: book.itemId,

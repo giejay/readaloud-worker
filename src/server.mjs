@@ -18,6 +18,9 @@
 //   PATCH  /watch/:itemId       {"skip": true|false} or {"top": true} (admin)
 //   POST   /watch/:itemId/retry | /rebuild                          (admin)
 //   GET    /watch/:itemId/cover?token=<token>
+//   GET    /watch/:itemId/ebooks[?provider=&bookId=]  EPUBs Shelfmark can find (admin)
+//   POST   /watch/:itemId/ebooks {"sourceId"}         download one, next to the book (admin)
+//   DELETE /watch/:itemId/ebooks                       forget a failed download (admin)
 
 import { readFileSync } from "node:fs"
 import { createServer } from "node:http"
@@ -27,7 +30,7 @@ import { authenticate, describeItem, fetchCover, getItem, HttpError, login, refr
 import { config } from "./config.mjs"
 import { cancel, enqueue, getJob, listJobs, loadJobs, publicJob, start } from "./jobs.mjs"
 import { finishSignIn, signInMethods, startSignIn } from "./sso.mjs"
-import { moveToTop, requeue, scan, skip, startWatcher, unskip, view } from "./watch.mjs"
+import { clearFetch, ebookCandidates, fetchEbook, moveToTop, requeue, scan, skip, startWatcher, unskip, view } from "./watch.mjs"
 
 const PAGE = readFileSync(new URL("./web/index.html", import.meta.url))
 
@@ -136,6 +139,26 @@ async function handle(req, res) {
     requireAdmin(user)
     await scan()
     return send(res, 200, view())
+  }
+  const ebookMatch = /^\/watch\/([^/]+)\/ebooks$/.exec(path)
+  if (ebookMatch) {
+    requireAdmin(user)
+    const itemId = ebookMatch[1]
+    if (req.method === "GET") {
+      const provider = url.searchParams.get("provider")
+      const bookId = url.searchParams.get("bookId")
+      return send(res, 200, await ebookCandidates(itemId, provider && bookId ? { provider, bookId } : {}))
+    }
+    if (req.method === "POST") {
+      const { sourceId } = await readJson(req)
+      if (!sourceId) throw new HttpError(400, "sourceId is required")
+      await fetchEbook(itemId, sourceId, user)
+      return send(res, 200, view())
+    }
+    if (req.method === "DELETE") {
+      await clearFetch(itemId)
+      return send(res, 200, view())
+    }
   }
   const watchMatch = /^\/watch\/([^/]+)(?:\/(retry|rebuild))?$/.exec(path)
   if (watchMatch) {

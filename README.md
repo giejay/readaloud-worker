@@ -198,6 +198,28 @@ it names is the one to add in step 2.
 
 Without a proxy address, sign in with an API key instead.
 
+## Finding missing EPUBs with Shelfmark
+
+A book with only audio can't get a read-along. If you run
+[Shelfmark](https://github.com/calibrain/shelfmark), the worker can ask it
+for the EPUB. Set `SHELFMARK_URL` (and `SHELFMARK_API_KEY` if your Shelfmark
+uses one); the worker reaches Shelfmark over HTTP and needs no access to its
+download folder.
+
+On the queue page, a book without an EPUB shows **No EPUB** under "Needs
+attention", with a **Find EPUB** button (admins only):
+
+1. The worker searches Shelfmark for the book's title and author and shows
+   the best match with its English (or the book's language) EPUB releases,
+   plus the other books the search found, in case the match is wrong.
+   Searching Shelfmark's sources can take a minute.
+2. Pick a release and press **Download**. Nothing downloads before that.
+3. Shelfmark downloads it to its own folder as usual. The worker then copies
+   the EPUB into the audiobook's folder, named like the audio file, asks
+   Audiobookshelf to rescan the book, and queues the read-along.
+
+If the download fails, the book says why, with a **Try another** button.
+
 ## Settings
 
 All settings are environment variables.
@@ -209,6 +231,8 @@ All settings are environment variables.
 | `PATH_MAP` | | Audiobookshelf's book folder `=` the same folder in this container, when the two differ. Separate several with `;`. |
 | `ABS_PUBLIC_URL` | `ABS_URL` | The address people open Audiobookshelf at. Only for SSO sign-in. |
 | `WORKER_URL` | the address the browser used | The worker's own public address, if your proxy hides it. Only for SSO sign-in. |
+| `SHELFMARK_URL` | | Your Shelfmark server, for finding EPUBs of books that only have audio. |
+| `SHELFMARK_API_KEY` | | Shelfmark's API key, if it uses one. |
 | `WATCH_INTERVAL` | `15` | Minutes between checks of what you are listening to. `0` turns the watcher off. |
 | `WATCH_LIMIT` | `25` | How many of the most recently played books to look at. |
 | `WATCH_LIBRARIES` | all | Comma-separated library names or ids to watch. |
@@ -262,6 +286,9 @@ they can see. CORS is open so that the mobile app's web view can call the API.
 | `PATCH /watch/:itemId` `{"skip": true}` or `{"top": true}` | Skips or unskips a book, or moves it to the front of the queue (admin) |
 | `POST /watch/:itemId/retry`, `/rebuild` | Queues the book again; Rebuild also rebuilds an up-to-date read-along (admin) |
 | `GET /watch/:itemId/cover?token=…` | The book's cover |
+| `GET /watch/:itemId/ebooks[?provider=&bookId=]` | EPUB releases Shelfmark finds for the book, its best match and the alternatives (admin) |
+| `POST /watch/:itemId/ebooks` `{"sourceId"}` | Downloads one of those through Shelfmark and puts it next to the audiobook (admin) |
+| `DELETE /watch/:itemId/ebooks` | Forgets a failed download (admin) |
 
 A job has these fields:
 

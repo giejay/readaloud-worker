@@ -7,12 +7,15 @@
 // its epub or audio changes, or someone presses Retry; otherwise one broken
 // book would take the CPU every interval.
 
-import { existsSync, readFileSync } from "node:fs"
-import { mkdir, rename, stat, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { createWriteStream, existsSync, readFileSync } from "node:fs"
+import { mkdir, open, rename, rm, stat, writeFile } from "node:fs/promises"
+import { basename, extname, join } from "node:path"
+import { Readable } from "node:stream"
+import { pipeline as pipe } from "node:stream/promises"
 
-import { describeItem, getItem, getItemsInProgress, getLibraries, HttpError } from "./abs.mjs"
-import { config } from "./config.mjs"
+import { describeItem, getItem, getItemsInProgress, getLibraries, HttpError, normalizeLanguage, rescanItem } from "./abs.mjs"
+import { config, toWorkerPath } from "./config.mjs"
+import { downloadStates, fetchDownload, findEbooks, shelfmarkEnabled, startDownload } from "./shelfmark.mjs"
 import { cancel, enqueue, listJobs, onJobFinished, PRIORITY, queuedJobs, reorder, runningJob } from "./jobs.mjs"
 import { readaloudPathFor, readExistingSync, sourceFingerprint } from "./pipeline.mjs"
 
@@ -26,6 +29,8 @@ const state = {
   items: [],
   /** itemId => { title, author, libraryName, skippedAt } */
   skips: {},
+  /** EPUBs being fetched through Shelfmark: itemId => { taskId, release, startedAt, state, progress, message, error } */
+  fetches: {},
 }
 let scanning = null
 let timer = null
@@ -39,6 +44,7 @@ function load() {
   if (!existsSync(stateFile)) return
   try {
     Object.assign(state, JSON.parse(readFileSync(stateFile, "utf-8")))
+    state.fetches ??= {}
   } catch (error) {
     console.error("watch.json is unreadable, starting fresh:", error.message)
   }
@@ -94,9 +100,16 @@ async function check(entry, rank) {
   } catch (error) {
     // 422: no epub or no audio; 500: the worker can't see the files
     const unsupported = error instanceof HttpError && [404, 422, 500].includes(error.status)
-    Object.assign(entry, { state: unsupported ? "unsupported" : "error", reason: error.message })
+    Object.assign(entry, {
+      state: unsupported ? "unsupported" : "error",
+      reason: error.message,
+      // Shelfmark may be able to find the EPUB
+      missingEbook: error?.code === "no-epub",
+    })
+    if (entry.missingEbook && state.fetches[entry.itemId]) entry.state = "fetching"
     return
   }
+  entry.missingEbook = false
 
   const fingerprint = await sourceFingerprint(book.epubPath, book.tracks).catch(() => null)
   const sync = await existingSync(readaloudPathFor(book.epubPath, book.tracks))
@@ -115,12 +128,16 @@ async function check(entry, rank) {
 
   // a cancelled or failed Rebuild says nothing about whether a normal build would work
   const last = listJobs({ itemId: entry.itemId }).find((j) => !j.force) ?? null
-  const sameSources = !last?.fingerprint || last.fingerprint === fingerprint
-  if (last && ["failed", "cancelled"].includes(last.status) && sameSources) {
+  // Older jobs (and those from before this was recorded) have no fingerprint.
+  // For a failed build that counts as unchanged, so a broken book isn't retried
+  // every interval; for a finished build it doesn't, so a new or replaced EPUB
+  // (from Shelfmark, say) still gets its read-along.
+  const unchanged = Boolean(last?.fingerprint) && last.fingerprint === fingerprint
+  if (last && ["failed", "cancelled"].includes(last.status) && (unchanged || !last.fingerprint)) {
     Object.assign(entry, { state: last.status, reason: last.error ?? (last.status === "cancelled" ? "the build was cancelled" : null) })
     return
   }
-  if (last?.status === "done" && sameSources) {
+  if (last?.status === "done" && unchanged) {
     // built from these very files, yet the read-along doesn't match: don't loop on it
     Object.assign(entry, { state: "failed", reason: "built, but the read-along on disk doesn't match its sources" })
     return
@@ -206,6 +223,7 @@ export function startWatcher() {
     await check(state.items[index], index)
     await save()
   })
+  if (Object.keys(state.fetches ?? {}).length) pollFetches()
   setTimeout(() => scan().finally(schedule), 10_000)
   nextScanAt = new Date(Date.now() + 10_000).toISOString()
 }
@@ -302,9 +320,130 @@ export function view() {
     // watched books that aren't building or waiting: ready, needing attention or skipped
     items: state.items
       .filter((e) => !position.has(e.itemId) && running?.itemId !== e.itemId)
-      .map((e) => ({ ...e, state: state.skips[e.itemId] ? "skipped" : e.state })),
+      .map((e) => ({ ...e, state: state.skips[e.itemId] ? "skipped" : e.state, fetch: state.fetches[e.itemId] ?? null })),
+    shelfmark: shelfmarkEnabled(),
     skipped: Object.entries(state.skips)
       .filter(([id]) => !meta.has(id))
       .map(([itemId, s]) => ({ itemId, ...s, state: "skipped" })),
   }
+}
+
+// --- EPUBs from Shelfmark ----------------------------------------------------
+
+const POLL_MS = 5_000
+// a download that has left Shelfmark's status list (it keeps finished ones an
+// hour) is fetched from its history once; one that never shows up is given up
+let pollTimer = null
+
+/** EPUB candidates from Shelfmark for a book without one (optionally for another book of the search). */
+export async function ebookCandidates(itemId, choice = {}) {
+  const entry = requireEntry(itemId)
+  const item = await getItem(itemId, config.absApiKey)
+  const language = normalizeLanguage(item.media?.metadata?.language) ?? config.defaultLanguage
+  return findEbooks(itemId, { title: entry.title, author: entry.author, language }, choice)
+}
+
+/** Has Shelfmark download one of the candidates; the worker puts it next to the audiobook when it's done. */
+export async function fetchEbook(itemId, sourceId, user) {
+  const entry = requireEntry(itemId)
+  if (state.fetches[itemId] && !state.fetches[itemId].error) throw new HttpError(409, "an EPUB is already being fetched for this book")
+  const { taskId, release } = await startDownload(itemId, sourceId)
+  state.fetches[itemId] = {
+    taskId,
+    release,
+    requestedBy: user?.username ?? null,
+    startedAt: new Date().toISOString(),
+    state: "queued",
+    progress: null,
+    message: null,
+    error: null,
+  }
+  if (entryFor(itemId)) entryFor(itemId).state = "fetching"
+  console.log(`[shelfmark] ${entry.title}: downloading "${release.title}" (${release.size ?? "?"})`)
+  await save()
+  pollFetches()
+}
+
+/** Forgets a failed fetch, so the book can be looked up again. */
+export async function clearFetch(itemId) {
+  delete state.fetches[itemId]
+  const index = state.items.findIndex((e) => e.itemId === itemId)
+  if (index >= 0) await check(state.items[index], index)
+  await save()
+}
+
+function pollFetches() {
+  if (pollTimer) return
+  pollTimer = setTimeout(async () => {
+    pollTimer = null
+    await pollOnce().catch((error) => console.error("[shelfmark] status check failed:", error.message))
+    if (Object.values(state.fetches).some((f) => !f.error)) pollFetches()
+  }, POLL_MS)
+}
+
+async function pollOnce() {
+  const active = Object.entries(state.fetches).filter(([, f]) => !f.error)
+  if (active.length === 0) return
+  const states = await downloadStates()
+  for (const [itemId, fetch] of active) {
+    const now = states.get(fetch.taskId)
+    if (now) {
+      fetch.seen = true
+      Object.assign(fetch, { state: now.state, progress: now.progress, message: now.message })
+      if (now.state === "error" || now.state === "cancelled") {
+        fetch.error = now.message || `the download was ${now.state === "error" ? "not successful" : "cancelled"} in Shelfmark`
+      } else if (now.state === "complete") {
+        await deliver(itemId, fetch)
+      }
+    } else if (fetch.seen || Date.now() - Date.parse(fetch.startedAt) > 120_000) {
+      // gone from the list: finished more than an hour ago, or Shelfmark restarted
+      await deliver(itemId, fetch)
+    }
+  }
+  await save()
+}
+
+/** Copies the finished EPUB into the audiobook's folder and has Audiobookshelf pick it up. */
+async function deliver(itemId, fetch) {
+  let target = null
+  try {
+    const item = await getItem(itemId, config.absApiKey)
+    const folder = toWorkerPath(item.path)
+    const tracks = item.media?.tracks ?? []
+    // named like the audio, so the read-along gets the same name too
+    const stem = tracks.length === 1 ? basename(tracks[0].metadata.path, extname(tracks[0].metadata.path)) : basename(folder)
+    target = join(folder, `${stem}.epub`)
+    if (existsSync(target)) throw new Error(`${basename(target)} already exists in the book's folder`)
+
+    const res = await fetchDownload(fetch.taskId)
+    const partial = join(folder, `.${basename(target)}.tmp`)
+    try {
+      await pipe(Readable.fromWeb(res.body), createWriteStream(partial))
+      // an EPUB is a zip: refuse an error page or another format saved as .epub
+      const fh = await open(partial)
+      const head = Buffer.alloc(4)
+      await fh.read(head, 0, 4, 0)
+      await fh.close()
+      if (head.toString("latin1", 0, 2) !== "PK") throw new Error("Shelfmark's file isn't an EPUB")
+      await rename(partial, target)
+    } catch (error) {
+      await rm(partial, { force: true })
+      throw error
+    }
+  } catch (error) {
+    fetch.error = `couldn't put the EPUB next to the audiobook: ${error.message}`
+    console.error(`[shelfmark] ${fetch.release?.title}: ${fetch.error}`)
+    return
+  }
+
+  console.log(`[shelfmark] saved ${target}`)
+  delete state.fetches[itemId]
+  await rescanItem(itemId)
+  // give Audiobookshelf a moment to see the new file, then queue the read-along
+  setTimeout(async () => {
+    const index = state.items.findIndex((e) => e.itemId === itemId)
+    if (index < 0) return
+    await check(state.items[index], index)
+    await save()
+  }, 5_000)
 }

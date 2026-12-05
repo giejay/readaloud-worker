@@ -34,6 +34,8 @@
   .info { flex: 1; min-width: 0; }
   .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .sub { font-size: 13px; color: var(--muted); }
+  .lookup { padding: 4px 14px 12px 62px; display: grid; gap: 6px; }
+  .release { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 14px; }
   .badge { font-size: 12px; padding: 2px 8px; border-radius: 6px; white-space: nowrap; background: var(--chip); }
   .badge.ok { color: var(--ok); } .badge.warn { color: var(--warn); } .badge.bad { color: var(--bad); }
   .icon { background: none; border: none; padding: 6px; font-size: 18px; line-height: 1; color: var(--muted); }
@@ -124,8 +126,49 @@ async function load() {
   }
   render()
   // quick refresh while something is happening, slow otherwise
-  const active = data && (data.running || data.scanning)
+  const active = data && (data.running || data.scanning || data.items.some((b) => b.fetch && !b.fetch.error))
   pollTimer = setTimeout(load, active ? 10_000 : 60_000)
+}
+
+// Shelfmark lookups shown under a book: itemId => { loading, error, result }
+const lookups = {}
+
+async function lookUp(itemId, choice) {
+  lookups[itemId] = { loading: true }
+  render()
+  try {
+    const q = choice ? "?" + new URLSearchParams(choice) : ""
+    lookups[itemId] = { result: await api("GET", "/watch/" + encodeURIComponent(itemId) + "/ebooks" + q) }
+  } catch (e) {
+    lookups[itemId] = { error: e.message }
+  }
+  render()
+}
+
+function lookupPanel(b) {
+  const l = lookups[b.itemId]
+  if (!l) return ""
+  if (l.loading) return `<div class="lookup muted">Asking Shelfmark… Searching its sources can take a minute.</div>`
+  if (l.error) return `<div class="lookup"><div class="error">${esc(l.error)}</div></div>`
+  const { book, alternatives, releases } = l.result
+  if (!book) return `<div class="lookup muted">Shelfmark found no book for “${esc(l.result.query)}”. ${btnText("Close", "close-lookup:" + b.itemId)}</div>`
+  const bookLine = (x) => `${esc(x.title || "?")}${x.authors?.length ? " — " + esc(x.authors.join(", ")) : ""}${x.year ? " (" + x.year + ")" : ""}${x.series ? " · " + esc(x.series) : ""}`
+  return `<div class="lookup">
+    <div class="sub">Shelfmark's match: <b>${bookLine(book)}</b></div>
+    ${releases.length
+      ? releases.map((r) => `<div class="release"><span>${esc(r.title || "EPUB")}<span class="muted"> · ${[r.size, r.language].filter(Boolean).map(esc).join(" · ")}</span></span>${btnText("Download", "fetch:" + b.itemId + ":" + r.sourceId)}</div>`).join("")
+      : `<div class="muted">No EPUB found for this book.</div>`}
+    ${alternatives.length ? `<div class="sub">Not this book? ${alternatives.map((a) => `<button class="chip" data-act="${esc("lookup-other:" + b.itemId + ":" + a.provider + ":" + a.bookId)}">${bookLine(a)}</button>`).join(" ")}</div>` : ""}
+    <div>${btnText("Close", "close-lookup:" + b.itemId)}</div>
+  </div>`
+}
+
+const btnText = (label, action) => (data.canEdit ? `<button data-act="${esc(action)}" ${busy ? "disabled" : ""}>${esc(label)}</button>` : "")
+
+function fetchLine(f) {
+  if (f.error) return "Fetching the EPUB failed: " + f.error
+  const pct = typeof f.progress === "number" ? Math.round(f.progress > 1 ? f.progress : f.progress * 100) + "%" : ""
+  return `Fetching “${f.release?.title || "EPUB"}” through Shelfmark: ${f.state}${pct ? ", " + pct : ""}`
 }
 
 async function act(method, path, body) {
@@ -231,7 +274,7 @@ function render() {
   const libraries = [...new Set([...data.items, ...data.queue, ...data.skipped].map((b) => b.libraryName).filter(Boolean))].sort()
   const r = data.running
   const queue = data.queue.filter(inLibrary)
-  const attention = data.items.filter((b) => ["failed", "cancelled", "unsupported", "error"].includes(b.state) && inLibrary(b))
+  const attention = data.items.filter((b) => ["failed", "cancelled", "unsupported", "error", "fetching"].includes(b.state) && inLibrary(b))
   const ready = data.items.filter((b) => b.state === "ready" && inLibrary(b))
   const skipped = [...data.items.filter((b) => b.state === "skipped"), ...data.skipped].filter(inLibrary)
 
@@ -266,10 +309,16 @@ function render() {
       })), r ? "Nothing else waiting." : data.watching && !attention.length && ready.length ? "Nothing waiting: every recently played book has a read-along." : "Nothing waiting.")}
     ${attention.length ? section("Needs attention", attention.map((b) =>
       row(b, {
-        sub: meta(b, [b.reason]),
-        badge: `<span class="badge ${b.state === "unsupported" ? "warn" : "bad"}">${{ unsupported: "Can't build", failed: "Failed", cancelled: "Cancelled", error: "Couldn't check" }[b.state]}</span>`,
-        actions: (b.state === "unsupported" || b.state === "error" ? "" : btn("↻", "retry:" + b.itemId, "Try again")) + btn("⊘", "skip:" + b.itemId, "Skip this book"),
-      })), "") : ""}
+        sub: meta(b, [b.fetch ? fetchLine(b.fetch) : b.reason]),
+        badge: b.state === "fetching" && !b.fetch?.error
+          ? `<span class="badge ok">Fetching EPUB</span>`
+          : `<span class="badge ${b.state === "unsupported" || b.state === "fetching" ? "warn" : "bad"}">${{ unsupported: b.missingEbook ? "No EPUB" : "Can't build", failed: "Failed", cancelled: "Cancelled", error: "Couldn't check", fetching: "No EPUB" }[b.state]}</span>`,
+        actions:
+          (b.fetch?.error ? btnText("Try another", "clear-fetch:" + b.itemId) : "") +
+          (b.missingEbook && data.shelfmark && !b.fetch && !lookups[b.itemId] ? btnText("Find EPUB", "lookup:" + b.itemId) : "") +
+          (b.state === "unsupported" || b.state === "error" || b.state === "fetching" ? "" : btn("↻", "retry:" + b.itemId, "Try again")) +
+          btn("⊘", "skip:" + b.itemId, "Skip this book"),
+      }) + lookupPanel(b)), "") : ""}
     ${section("Ready", showReady ? ready.map((b) =>
       row(b, {
         sub: meta(b, [b.builtAt ? "built " + ago(b.builtAt) : null, b.sentences ? b.sentences.toLocaleString() + " sentences" : null]),
@@ -298,6 +347,21 @@ $app.addEventListener("click", (e) => {
   if (action === "retry") return act("POST", "/watch/" + enc + "/retry")
   if (action === "rebuild") return act("POST", "/watch/" + enc + "/rebuild")
   if (action === "cancel" && confirm("Cancel this build?")) return act("DELETE", "/jobs/" + enc)
+  if (action === "lookup") return lookUp(id)
+  if (action === "lookup-other") {
+    const [, itemId, provider, ...rest] = el.dataset.act.split(":")
+    const bookId = rest.join(":")
+    return lookUp(itemId, { provider, bookId })
+  }
+  if (action === "close-lookup") { delete lookups[id]; return render() }
+  if (action === "fetch") {
+    // a source id may contain ":" itself
+    const [, itemId, ...rest] = el.dataset.act.split(":")
+    const sourceId = rest.join(":")
+    delete lookups[itemId]
+    return act("POST", "/watch/" + encodeURIComponent(itemId) + "/ebooks", { sourceId })
+  }
+  if (action === "clear-fetch") return act("DELETE", "/watch/" + enc + "/ebooks")
 })
 
 render()

@@ -36,6 +36,9 @@ export const config = {
   defaultLanguage: env.DEFAULT_LANGUAGE ?? "en",
   ctcModel: env.CTC_MODEL ?? "quartznet15x5",
   ctcDevice: env.CTC_DEVICE ?? "cpu",
+  // optional Shelfmark server, to find an EPUB for books that only have audio
+  shelfmarkUrl: (env.SHELFMARK_URL ?? "").replace(/\/+$/, ""),
+  shelfmarkApiKey: env.SHELFMARK_API_KEY || null,
   // the watcher: every WATCH_INTERVAL minutes (0 = off) it looks at the API
   // key user's recently played books and queues read-alongs for them
   watchInterval: Math.max(0, parseFloat(env.WATCH_INTERVAL ?? "15")),

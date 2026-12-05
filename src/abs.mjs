@@ -6,9 +6,11 @@ import { config, toWorkerPath } from "./config.mjs"
 import { READALOUD_SUFFIX } from "./pipeline.mjs"
 
 export class HttpError extends Error {
-  constructor(status, message) {
+  /** @param {string} [code] a machine-readable reason, e.g. "no-epub" */
+  constructor(status, message, code) {
     super(message)
     this.status = status
+    this.code = code
   }
 }
 
@@ -161,7 +163,7 @@ export function describeItem(item) {
     ...(item.libraryFiles ?? []).filter((f) => f.fileType === "ebook").map((f) => f.metadata?.path),
   ].filter((p) => p && p.toLowerCase().endsWith(".epub") && !isReadaloud(p) && !isBackup(p))
   const epub = epubCandidates[0]
-  if (!epub) throw new HttpError(422, "this book has no epub (other ebook formats are not supported)")
+  if (!epub) throw new HttpError(422, "this book has no epub (other ebook formats are not supported)", "no-epub")
 
   const absTracks = media.tracks ?? []
   if (absTracks.length === 0) throw new HttpError(422, "this book has no audio")
