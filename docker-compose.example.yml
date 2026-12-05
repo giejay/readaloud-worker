@@ -27,6 +27,9 @@ services:
       # WATCH_INTERVAL: 15        # minutes between checks, 0 turns it off
       # WATCH_LIMIT: 25           # how many recently played books to look at
       # WATCH_LIBRARIES: ""       # comma-separated library names or ids; empty = all
+      # SSO sign-in on the queue page (see the README): the address people open
+      # Audiobookshelf at, when ABS_URL is an internal one
+      # ABS_PUBLIC_URL: https://abs.example.com
     volumes:
       # the same host folder Audiobookshelf mounts at /books, at the same path, read-write
       - /media/books:/books:rw

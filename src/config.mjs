@@ -20,6 +20,12 @@ export const config = {
   port: parseInt(env.PORT ?? "8090", 10),
   // where Audiobookshelf can be reached from this container
   absUrl: (env.ABS_URL ?? "").replace(/\/+$/, ""),
+  // where people open Audiobookshelf in their browser, if not ABS_URL; the SSO
+  // sign-in of the queue page needs it
+  absPublicUrl: (env.ABS_PUBLIC_URL ?? "").replace(/\/+$/, ""),
+  // where people open this worker, if a proxy hides it; by default the address
+  // the browser used
+  workerUrl: (env.WORKER_URL ?? "").replace(/\/+$/, ""),
   // optional admin API key, used to ask Audiobookshelf to rescan a book after
   // its read-along is written (a normal user's token is not allowed to)
   absApiKey: env.ABS_API_KEY || null,

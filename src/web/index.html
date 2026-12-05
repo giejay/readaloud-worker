@@ -18,6 +18,12 @@
   header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
   h1 { font-size: 20px; font-weight: 600; margin: 0; flex: 1; }
   .muted { color: var(--muted); font-size: 13px; }
+  a.button { display: block; text-align: center; text-decoration: none; font: inherit; border-radius: 8px; padding: 10px 12px; }
+  a.button.primary { background: var(--accent, #2563eb); color: #fff; }
+  .or { text-align: center; margin: 4px 0; }
+  .apikey { max-width: 360px; margin: 16px auto 0; }
+  .apikey summary { cursor: pointer; text-align: center; }
+  .apikey form { margin-top: 8px; }
   button { font: inherit; color: var(--text); background: var(--chip); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
   button:hover { border-color: var(--muted); }
   button:disabled { opacity: .5; cursor: default; }
@@ -40,6 +46,7 @@
   .empty { padding: 10px 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
   .error { color: var(--bad); font-size: 14px; margin: 8px 0; }
   form { max-width: 320px; margin: 15vh auto; display: grid; gap: 10px; }
+  #login { margin-bottom: 0; }
   input { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
   .toggle { cursor: pointer; user-select: none; }
 </style>
@@ -136,16 +143,56 @@ async function act(method, path, body) {
   load()
 }
 
-function renderLogin(message) {
+// which sign-ins Audiobookshelf offers; asked once
+let methods = null
+// an error the SSO sign-in sent back in the address
+let signInError = new URLSearchParams(location.search).get("error")
+if (signInError) history.replaceState(null, "", location.pathname)
+
+async function renderLogin(message) {
+  message ??= signInError
+  signInError = null
+  if (!methods) {
+    try {
+      const res = await fetch("/auth/methods")
+      methods = res.ok ? await res.json() : { local: true, openid: false }
+    } catch {
+      methods = { local: true, openid: false }
+    }
+  }
+  const sso = methods.openid
+    ? `<a class="button primary" href="/auth/openid">${esc(methods.buttonText || "Sign in with SSO")}</a>`
+    : ""
+  const password = methods.local
+    ? `${sso ? '<div class="muted or">or</div>' : ""}
+      <input name="username" placeholder="Username" autocomplete="username" required>
+      <input name="password" type="password" placeholder="Password" autocomplete="current-password">
+      <button type="submit">Sign in</button>`
+    : ""
   $app.innerHTML = `
     <form id="login">
       <h1>Read-along queue</h1>
       <div class="muted">Sign in with your Audiobookshelf account.</div>
-      <input name="username" placeholder="Username" autocomplete="username" required>
-      <input name="password" type="password" placeholder="Password" autocomplete="current-password">
-      <button type="submit">Sign in</button>
+      ${sso}${password}
       ${message ? `<div class="error">${esc(message)}</div>` : ""}
-    </form>`
+    </form>
+    <details class="apikey"${!methods.local && !methods.openid ? " open" : ""}>
+      <summary class="muted">Use an API key instead</summary>
+      <form id="apikey">
+        <input name="key" type="password" placeholder="Audiobookshelf API key" autocomplete="off" required>
+        <button type="submit">Use key</button>
+        <div class="muted">Create one in Audiobookshelf under Settings &gt; API Keys. The page keeps it in this browser.</div>
+      </form>
+    </details>`
+  document.getElementById("apikey").onsubmit = async (e) => {
+    e.preventDefault()
+    const key = new FormData(e.target).get("key").trim()
+    const res = await fetch("/watch", { headers: { Authorization: "Bearer " + key } }).catch(() => null)
+    if (!res?.ok) return renderLogin(res?.status === 401 ? "Audiobookshelf doesn't accept this key" : "Couldn't check the key")
+    // an API key doesn't expire, so there is nothing to refresh
+    saveTokens({ accessToken: key, refreshToken: null })
+    load()
+  }
   document.getElementById("login").onsubmit = async (e) => {
     e.preventDefault()
     const f = new FormData(e.target)

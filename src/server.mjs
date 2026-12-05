@@ -6,6 +6,9 @@
 //   GET    /health
 //   POST   /auth/login          {"username", "password"} => Audiobookshelf tokens
 //   POST   /auth/refresh        {"refreshToken"}         => new tokens
+//   GET    /auth/methods        which sign-ins Audiobookshelf offers
+//   GET    /auth/openid         SSO sign-in: redirects to the SSO provider
+//   GET    /auth/openid/done    where Audiobookshelf sends the browser back
 //   POST   /jobs                {"itemId": "...", "force": false}
 //   GET    /jobs[?itemId=]
 //   GET    /jobs/:id
@@ -23,6 +26,7 @@ import { Readable } from "node:stream"
 import { authenticate, describeItem, fetchCover, getItem, HttpError, login, refresh } from "./abs.mjs"
 import { config } from "./config.mjs"
 import { cancel, enqueue, getJob, listJobs, loadJobs, publicJob, start } from "./jobs.mjs"
+import { finishSignIn, signInMethods, startSignIn } from "./sso.mjs"
 import { moveToTop, requeue, scan, skip, startWatcher, unskip, view } from "./watch.mjs"
 
 const PAGE = readFileSync(new URL("./web/index.html", import.meta.url))
@@ -37,6 +41,11 @@ const CORS = {
 function send(res, status, body) {
   res.writeHead(status, { ...CORS, "Content-Type": "application/json" })
   res.end(body === undefined ? "" : JSON.stringify(body))
+}
+
+function redirect(res, location) {
+  res.writeHead(302, { Location: location, "Cache-Control": "no-store" })
+  res.end()
 }
 
 async function readJson(req) {
@@ -79,6 +88,27 @@ async function handle(req, res) {
     const { username, password } = await readJson(req)
     if (typeof username !== "string" || !username) throw new HttpError(400, "username is required")
     return send(res, 200, await login(username, String(password ?? "")))
+  }
+  if (path === "/auth/methods" && req.method === "GET") {
+    return send(res, 200, await signInMethods())
+  }
+  if (path === "/auth/openid" && req.method === "GET") {
+    try {
+      return redirect(res, await startSignIn(req))
+    } catch (error) {
+      return redirect(res, `/?error=${encodeURIComponent(error.message)}`)
+    }
+  }
+  if (path === "/auth/openid/done" && req.method === "GET") {
+    try {
+      const tokens = await finishSignIn(Object.fromEntries(url.searchParams))
+      // hand the tokens to the page the same way the password sign-in does
+      const json = JSON.stringify(tokens).replace(/</g, "\\u003c")
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" })
+      return res.end(`<!doctype html><meta charset="utf-8"><script>localStorage.setItem("readaloud-tokens", JSON.stringify(${json}));location.replace("/")</script>`)
+    } catch (error) {
+      return redirect(res, `/?error=${encodeURIComponent(error.message)}`)
+    }
   }
   if (path === "/auth/refresh" && req.method === "POST") {
     const { refreshToken } = await readJson(req)
