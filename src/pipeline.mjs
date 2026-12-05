@@ -11,7 +11,7 @@ import { basename, dirname, extname, join, posix } from "node:path"
 import { promisify } from "node:util"
 
 import { ctcAlign, emit, markup } from "@storyteller/align"
-import { Epub } from "@storyteller/epub"
+import { Epub, EpubVersionError } from "@storyteller/epub"
 
 const run = promisify(execFile)
 
@@ -36,6 +36,35 @@ export function readaloudPathFor(epubPath, tracks) {
       ? basename(tracks[0].path, extname(tracks[0].path))
       : basename(epubPath, extname(epubPath))
   return join(dirname(epubPath), `${stem}${READALOUD_SUFFIX}`)
+}
+
+/**
+ * Returns an EPUB 3 version of the book's ebook: the ebook itself when it is
+ * EPUB 3 already, else an upgraded copy in workDir. Throws a clear error for a
+ * file that isn't a usable EPUB at all.
+ */
+async function prepareEpub(epubPath, workDir, log) {
+  try {
+    // read-only: this only checks; the book's own file is never written
+    const epub = await Epub.from(epubPath, { readonly: true })
+    try {
+      await epub.getSpineItems()
+    } finally {
+      epub.discardAndClose()
+    }
+    return epubPath
+  } catch (error) {
+    if (!(error instanceof EpubVersionError)) throw new Error(`the ebook can't be read: ${error?.message ?? error}`)
+  }
+  const upgradedPath = join(workDir, "source-epub3.epub")
+  try {
+    const epub = await Epub.upgrade(epubPath, { outputPath: upgradedPath })
+    await epub.saveAndClose()
+  } catch (error) {
+    throw new Error(`the ebook is EPUB 2 and couldn't be converted to EPUB 3: ${error?.message ?? error}`)
+  }
+  log("the ebook is EPUB 2; converted a copy to EPUB 3")
+  return upgradedPath
 }
 
 /** Changes whenever the epub or any audio file is replaced or edited. */
@@ -192,6 +221,12 @@ export async function buildReadaloud(opts) {
   const emissionsDir = join(workDir, `emissions-${ctcModel}`)
   await mkdir(chunkDir, { recursive: true })
 
+  // 0. the ebook, first: a broken or unusable ebook should fail now, not after
+  // the hour of audio analysis. The aligner needs EPUB 3; an EPUB 2 (still most
+  // ebooks) is upgraded on a copy, the way Storyteller does on import.
+  const sourceEpub = await prepareEpub(epubPath, workDir, log)
+  check()
+
   // 1. audio pieces
   const pieces = planChunks(tracks, chapters)
   const audioSeconds = tracks.reduce((acc, t) => acc + t.duration, 0)
@@ -237,7 +272,7 @@ export async function buildReadaloud(opts) {
   onProgress("align", 0)
   const markedPath = join(workDir, "marked.epub")
   const alignedPath = join(workDir, "aligned.epub")
-  await markup(epubPath, markedPath, { granularity: "sentence", primaryLocale: locale })
+  await markup(sourceEpub, markedPath, { granularity: "sentence", primaryLocale: locale })
   check()
   await ctcAlign(markedPath, alignedPath, emissionsDir, chunkDir, {
     granularity: "sentence",
