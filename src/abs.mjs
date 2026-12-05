@@ -190,6 +190,7 @@ export function describeItem(item) {
     epubPath,
     tracks,
     chapters: (media.chapters ?? []).map((c) => ({ start: c.start, end: c.end, title: c.title })),
-    language: normalizeLanguage(media.metadata?.language) ?? config.defaultLanguage,
+    // null when Audiobookshelf has none: the build then reads the EPUB's own
+    language: normalizeLanguage(media.metadata?.language),
   }
 }

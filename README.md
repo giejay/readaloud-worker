@@ -41,8 +41,8 @@ every book you are listening to, and has a queue page to follow and steer that.
   that runs Audiobookshelf. More CPU cores make builds faster.
 - **An Android phone.** There is no iOS version.
 - **Books with both an EPUB and the audio** in the same Audiobookshelf item.
-  The matching model works for English; other languages need another model
-  (see `CTC_MODEL` below).
+  Any language works: the worker picks a model for the book's language (see
+  `CTC_MODEL` below). Set the language in Audiobookshelf or in the EPUB.
 
 ### 2. Create an API key in Audiobookshelf
 
@@ -237,8 +237,8 @@ All settings are environment variables.
 | `WATCH_LIMIT` | `25` | How many of the most recently played books to look at. |
 | `WATCH_LIBRARIES` | all | Comma-separated library names or ids to watch. |
 | `MAKE_PRIMARY` | `true` | Make each read-along the book's primary ebook. The original EPUB stays as a supplementary ebook. This lets the app download the read-along, and makes every reader save positions in the same file. |
-| `DEFAULT_LANGUAGE` | `en` | Used when a book has no language in its metadata. |
-| `CTC_MODEL` | `quartznet15x5` | The matching model. The default is English only; other languages need another model that Storyteller's aligner supports. |
+| `DEFAULT_LANGUAGE` | `en` | The book's language when neither Audiobookshelf nor the EPUB (its `dc:language`) says. |
+| `CTC_MODEL` | `quartznet15x5` | The matching model. Each book uses this model when it has the book's language, else `mms`, which covers about 1100 languages, as Storyteller does. `quartznet15x5` has ar, ca, de, en, es, fo, fr, hy, is, it, ja, kk, mt, pl, pt, ru and zh; `citrinet512` has ca, de, en, es, fr, hy, it, **nl**, pt, uk and zh. `mms` is about 1.2 GB and slower on a CPU. |
 | `PORT` | `8090` | The port inside the container. |
 
 Books are built one at a time, and a build uses every core it is given, so cap

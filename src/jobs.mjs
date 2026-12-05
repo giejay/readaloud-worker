@@ -197,6 +197,7 @@ async function runJob(job) {
       outputPath: job.outputPath,
       workDir: join(config.dataDir, "work", job.itemId),
       ctcModel: config.ctcModel,
+      defaultLanguage: config.defaultLanguage,
       ctcDevice: config.ctcDevice,
       signal: controller.signal,
       log: (msg) => console.log(`[${job.title}] ${msg}`),

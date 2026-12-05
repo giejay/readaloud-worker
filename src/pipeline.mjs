@@ -67,6 +67,39 @@ async function prepareEpub(epubPath, workDir, log) {
   return upgradedPath
 }
 
+// Languages each CTC model family has a model for, from Storyteller's
+// ghost-story constants (CTC_MODEL_VARIANTS), which the package doesn't export.
+// mms covers about 1100 languages.
+const CTC_LANGUAGES = {
+  quartznet15x5: ["ar", "ca", "de", "en", "es", "fo", "fr", "hy", "is", "it", "kk", "mt", "pl", "pt", "ru", "zh", "ja"],
+  citrinet256: ["en"],
+  citrinet512: ["ca", "de", "en", "es", "fr", "hy", "it", "nl", "pt", "uk", "zh"],
+  citrinet1024: ["en", "ko", "uk", "zh"],
+}
+
+/**
+ * The model to use for a language: the chosen family when it has that
+ * language, else mms, the multilingual one, as Storyteller does.
+ */
+export function chooseCtcModel(family, language) {
+  if (family === "mms") return "mms"
+  return CTC_LANGUAGES[family]?.includes(language) ? family : "mms"
+}
+
+/** The language the EPUB says it is in (dc:language), or null. */
+async function epubLanguage(path) {
+  try {
+    const epub = await Epub.from(path, { readonly: true })
+    try {
+      return (await epub.getLanguage())?.language ?? null
+    } finally {
+      epub.discardAndClose()
+    }
+  } catch {
+    return null
+  }
+}
+
 /** Changes whenever the epub or any audio file is replaced or edited. */
 export async function sourceFingerprint(epubPath, tracks) {
   const hash = createHash("sha256")
@@ -206,19 +239,18 @@ export async function buildReadaloud(opts) {
     language,
     workDir,
     ctcModel = "quartznet15x5",
+    defaultLanguage = "en",
     ctcDevice = "cpu",
     onProgress = () => {},
     log = () => {},
     signal,
   } = opts
   const outputPath = opts.outputPath ?? readaloudPathFor(epubPath, tracks)
-  const locale = new Intl.Locale(language)
   const started = performance.now()
   const check = () => signal?.throwIfAborted()
 
   const fingerprint = await sourceFingerprint(epubPath, tracks)
   const chunkDir = join(workDir, "chunks")
-  const emissionsDir = join(workDir, `emissions-${ctcModel}`)
   await mkdir(chunkDir, { recursive: true })
 
   // 0. the ebook, first: a broken or unusable ebook should fail now, not after
@@ -226,6 +258,18 @@ export async function buildReadaloud(opts) {
   // ebooks) is upgraded on a copy, the way Storyteller does on import.
   const sourceEpub = await prepareEpub(epubPath, workDir, log)
   check()
+
+  // the language decides the sentence splitting and the model: Audiobookshelf's
+  // metadata, else the EPUB's own, else DEFAULT_LANGUAGE. A Dutch book read as
+  // English matches only stray fragments.
+  const fromEpub = language ? null : await epubLanguage(sourceEpub)
+  const locale = new Intl.Locale(language ?? fromEpub ?? defaultLanguage)
+  const model = chooseCtcModel(ctcModel, locale.language)
+  log(
+    `language ${locale.language} (${language ? "Audiobookshelf" : fromEpub ? "the EPUB" : "DEFAULT_LANGUAGE"}), model ${model}` +
+      (model !== ctcModel ? ` (${ctcModel} has no ${locale.language} model)` : ""),
+  )
+  const emissionsDir = join(workDir, `emissions-${model}`)
 
   // 1. audio pieces
   const pieces = planChunks(tracks, chapters)
@@ -259,7 +303,7 @@ export async function buildReadaloud(opts) {
   await emit(chunkDir, emissionsDir, {
     engine: "ctc-local",
     device: ctcDevice,
-    model: ctcModel,
+    model,
     language: locale,
     signal,
     onProgress: (p) => onProgress("emissions", p),
@@ -289,7 +333,7 @@ export async function buildReadaloud(opts) {
   }
   const sync = {
     version: SYNC_VERSION,
-    generator: `readaloud-worker (Storyteller align, ctc ${ctcModel})`,
+    generator: `readaloud-worker (Storyteller align, ctc ${model})`,
     createdAt: new Date().toISOString(),
     language: locale.toString(),
     textRef: "id",

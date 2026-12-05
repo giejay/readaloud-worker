@@ -19,7 +19,7 @@ const { values: args } = parseArgs({
     epub: { type: "string" },
     audio: { type: "string", multiple: true },
     out: { type: "string" },
-    language: { type: "string", default: "en" },
+    language: { type: "string" },
     work: { type: "string", default: ".work" },
     "ctc-model": { type: "string", default: "quartznet15x5" },
     "ctc-device": { type: "string", default: "cpu" },
