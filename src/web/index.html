@@ -49,8 +49,35 @@
   .error { color: var(--bad); font-size: 14px; margin: 8px 0; }
   form { max-width: 320px; margin: 15vh auto; display: grid; gap: 10px; }
   #login { margin-bottom: 0; }
-  input { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+  input, select { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+  select { cursor: pointer; }
   .toggle { cursor: pointer; user-select: none; }
+  .tabs { display: flex; gap: 6px; }
+  .tab { border-radius: 8px; padding: 5px 12px; font-size: 14px; }
+  .tab.on { border-color: var(--accent); color: var(--accent); }
+  .panel { padding: 14px; border-top: 1px solid var(--line); display: grid; gap: 12px; }
+  .field { display: grid; gap: 4px; }
+  .field label { font-size: 13px; color: var(--muted); }
+  .field-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .field-row > input, .field-row > select { flex: 1; min-width: 160px; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .check { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 14px; }
+  .check input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); margin: 0; }
+  .primary-btn { background: var(--accent); color: #1b1b1b; border-color: var(--accent); font-weight: 600; }
+  .primary-btn:hover { opacity: .9; border-color: var(--accent); }
+  .ok-msg { color: var(--ok); font-size: 14px; }
+  .note { padding: 10px 12px; border-radius: 8px; background: var(--chip); font-size: 13px; color: var(--muted); line-height: 1.5; }
+  .model-picker { border: 1px solid var(--line); border-radius: 8px; padding: 8px; background: var(--bg); display: grid; gap: 6px; }
+  .model-list { max-height: 200px; overflow-y: auto; display: grid; gap: 4px; }
+  .model-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px; font-size: 13px; text-align: left; background: none; border: 1px solid transparent; }
+  .model-item:hover { background: var(--chip); border-color: var(--line); }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+  .stat { background: var(--chip); border-radius: 8px; padding: 10px 12px; }
+  .stat .num { font-size: 18px; font-weight: 600; }
+  .usage-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .usage-table th, .usage-table td { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); }
+  .usage-table th { color: var(--muted); font-weight: 500; border-top: none; }
+  .usage-table td.num, .usage-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -60,11 +87,30 @@ const TOKENS_KEY = "readaloud-tokens"
 const STAGES = { audio: "reading audio", emissions: "listening to the audio", align: "aligning", write: "writing the epub" }
 let tokens = JSON.parse(localStorage.getItem(TOKENS_KEY) || "null")
 let data = null
+let view = "queue" // "queue" | "ai"
 let library = "all"
 let showReady = false
 let busy = false
 let error = null
 let pollTimer = null
+
+// AI Settings & usage state
+let aiDraft = null
+let aiServer = null
+let aiDefaults = { openai: "https://api.openai.com/v1", anthropic: "https://api.anthropic.com", gemini: "https://generativelanguage.googleapis.com" }
+let aiUsage = null
+let aiBusy = false
+let aiMsg = null // { ok: boolean, text: string }
+let aiModels = null // { target: "model"|"embeddingModel", items: [], filter: "", loading: false, error: null }
+
+const OPENAI_PRESETS = [
+  { label: "OpenAI", url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  { label: "OpenRouter", url: "https://openrouter.ai/api/v1", model: "openai/gpt-4o-mini" },
+  { label: "Groq", url: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile" },
+  { label: "DeepSeek", url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  { label: "Ollama", url: "http://localhost:11434/v1", model: "" },
+  { label: "LM Studio", url: "http://localhost:1234/v1", model: "" },
+]
 
 const $app = document.getElementById("app")
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c])
@@ -124,10 +170,285 @@ async function load() {
     if (!tokens) return
     error = e.message
   }
-  render()
+  // don't overwrite the AI form while the admin is editing it
+  if (view === "queue") render()
   // quick refresh while something is happening, slow otherwise
   const active = data && (data.running || data.scanning || data.items.some((b) => b.fetch && !b.fetch.error))
   pollTimer = setTimeout(load, active ? 10_000 : 60_000)
+}
+
+async function loadAi() {
+  aiBusy = true
+  render()
+  try {
+    const [cfg, usage] = await Promise.all([api("GET", "/ai/settings"), api("GET", "/ai/usage")])
+    aiDefaults = cfg.defaults || aiDefaults
+    aiServer = cfg.settings
+    aiDraft = { ...cfg.settings, features: { ...cfg.settings.features }, apiKey: "", clearApiKey: false }
+    aiUsage = usage
+    aiMsg = null
+  } catch (e) {
+    aiMsg = { ok: false, text: e.message }
+  } finally {
+    aiBusy = false
+    render()
+  }
+}
+
+function readAiForm() {
+  if (!aiDraft) return
+  const $ = (id) => document.getElementById(id)
+  if (!$("ai-provider")) return
+  aiDraft.enabled = $("ai-enabled").checked
+  aiDraft.provider = $("ai-provider").value
+  aiDraft.baseUrl = $("ai-baseUrl").value.trim()
+  aiDraft.apiKey = $("ai-apiKey").value
+  aiDraft.model = $("ai-model").value.trim()
+  aiDraft.embeddingModel = $("ai-embeddingModel").value.trim()
+  aiDraft.features = {
+    recap: $("ai-feat-recap").checked,
+    xray: $("ai-feat-xray").checked,
+    ask: $("ai-feat-ask").checked,
+    recommend: $("ai-feat-recommend").checked,
+  }
+  aiDraft.access = $("ai-access").value
+  aiDraft.dailyTokenBudget = Math.max(0, parseInt($("ai-budget").value || "0", 10) || 0)
+  aiDraft.prebuildSummaries = $("ai-prebuild").value
+  aiDraft.recapAfterDays = Math.max(0, parseInt($("ai-recapDays").value || "3", 10) || 0)
+  aiDraft.allowNoEpubRecap = $("ai-noEpub").checked
+}
+
+function aiPayload() {
+  readAiForm()
+  const p = {
+    enabled: aiDraft.enabled,
+    provider: aiDraft.provider,
+    baseUrl: aiDraft.baseUrl,
+    model: aiDraft.model,
+    embeddingModel: aiDraft.embeddingModel,
+    features: aiDraft.features,
+    access: aiDraft.access,
+    dailyTokenBudget: aiDraft.dailyTokenBudget,
+    prebuildSummaries: aiDraft.prebuildSummaries,
+    recapAfterDays: aiDraft.recapAfterDays,
+    allowNoEpubRecap: aiDraft.allowNoEpubRecap,
+  }
+  if (aiDraft.apiKey.trim()) {
+    aiDraft.clearApiKey = false
+    p.apiKey = aiDraft.apiKey.trim()
+  } else if (aiDraft.clearApiKey) {
+    p.clearApiKey = true
+  }
+  return p
+}
+
+async function saveAi() {
+  aiBusy = true
+  aiMsg = null
+  const body = aiPayload()
+  render()
+  try {
+    const res = await api("PUT", "/ai/settings", body)
+    aiServer = res.settings
+    aiDraft = { ...res.settings, features: { ...res.settings.features }, apiKey: "", clearApiKey: false }
+    aiMsg = { ok: true, text: "Settings saved." }
+  } catch (e) {
+    aiMsg = { ok: false, text: e.message }
+  } finally {
+    aiBusy = false
+    render()
+  }
+}
+
+async function testAi() {
+  aiBusy = true
+  aiMsg = null
+  const body = aiPayload()
+  render()
+  try {
+    const res = await api("POST", "/ai/test", body)
+    aiMsg = { ok: true, text: `Connected to ${res.model} in ${res.latencyMs} ms (“${res.reply || "OK"}”).` }
+    aiUsage = await api("GET", "/ai/usage").catch(() => aiUsage)
+  } catch (e) {
+    aiMsg = { ok: false, text: e.message }
+  } finally {
+    aiBusy = false
+    render()
+  }
+}
+
+async function browseModels(target) {
+  const body = aiPayload()
+  aiModels = { target, items: [], filter: "", loading: true, error: null }
+  render()
+  try {
+    const res = await api("POST", "/ai/models", body)
+    aiModels = { target, items: res.models || [], filter: "", loading: false, error: null }
+  } catch (e) {
+    aiModels = { target, items: [], filter: "", loading: false, error: e.message }
+  }
+  render()
+}
+
+function fmtTokens(n) {
+  return Number(n || 0).toLocaleString()
+}
+
+function renderAiTab() {
+  if (!aiDraft) {
+    return `<p class="muted">Loading AI settings…</p>${aiMsg ? `<div class="${aiMsg.ok ? "ok-msg" : "error"}">${esc(aiMsg.text)}</div>` : ""}`
+  }
+  const d = aiDraft
+  const presets = d.provider === "openai"
+    ? `<div class="chips" style="margin:0">${OPENAI_PRESETS.map((p, i) => `<button type="button" class="chip" data-preset="${i}">${esc(p.label)}</button>`).join("")}</div>`
+    : ""
+
+  const picker = aiModels
+    ? `<div class="model-picker">
+        <div class="field-row">
+          <input id="ai-model-filter" placeholder="Filter models…" value="${esc(aiModels.filter)}">
+          <button type="button" data-act="close-models">Close</button>
+        </div>
+        ${aiModels.loading ? `<div class="muted">Fetching models…</div>` : aiModels.error ? `<div class="error">${esc(aiModels.error)}</div>` : (() => {
+          const q = aiModels.filter.trim().toLowerCase()
+          const list = aiModels.items.filter((m) => !q || m.id.toLowerCase().includes(q) || (m.name || "").toLowerCase().includes(q)).slice(0, 80)
+          if (!list.length) return `<div class="muted">No matching models.</div>`
+          return `<div class="model-list">${list.map((m) => `<button type="button" class="model-item" data-pick-model="${esc(m.id)}"><span>${esc(m.id)}</span>${m.embedding ? `<span class="badge">embedding</span>` : ""}</button>`).join("")}</div>`
+        })()}
+      </div>`
+    : ""
+
+  const u = aiUsage
+  const featRows = Object.entries(u?.last30Days?.byFeature || {}).sort((a, b) => b[1].totalTokens - a[1].totalTokens)
+  const userRows = Object.entries(u?.last30Days?.byUser || {}).sort((a, b) => b[1].totalTokens - a[1].totalTokens)
+
+  return `
+    ${aiMsg ? `<div class="${aiMsg.ok ? "ok-msg" : "error"}" style="margin-bottom:10px">${esc(aiMsg.text)}</div>` : ""}
+
+    <div class="card">
+      <div class="sec"><span>AI Provider</span><span class="badge ${d.enabled && aiServer?.configured ? "ok" : ""}">${d.enabled ? (aiServer?.configured ? "Active" : "Needs model/key") : "Off"}</span></div>
+      <div class="panel">
+        <label class="check"><input id="ai-enabled" type="checkbox" ${d.enabled ? "checked" : ""}> Enable Lectern AI companion features</label>
+
+        <div class="field">
+          <label for="ai-provider">Provider</label>
+          <select id="ai-provider">
+            <option value="openai" ${d.provider === "openai" ? "selected" : ""}>OpenAI-compatible (OpenAI, OpenRouter, Groq, DeepSeek, Ollama, LM Studio)</option>
+            <option value="anthropic" ${d.provider === "anthropic" ? "selected" : ""}>Anthropic</option>
+            <option value="gemini" ${d.provider === "gemini" ? "selected" : ""}>Google Gemini</option>
+          </select>
+        </div>
+        ${presets}
+
+        <div class="field">
+          <label for="ai-baseUrl">Base URL</label>
+          <input id="ai-baseUrl" value="${esc(d.baseUrl)}" placeholder="${esc(aiDefaults[d.provider] || "")}">
+        </div>
+
+        <div class="field">
+          <label for="ai-apiKey">API Key ${aiServer?.hasApiKey && !d.clearApiKey ? `· <span class="badge ok">Saved (${esc(aiServer.apiKeyHint)})</span>` : d.provider === "openai" ? "· optional for local servers like Ollama" : ""}</label>
+          <div class="field-row">
+            <input id="ai-apiKey" type="password" value="${esc(d.apiKey)}" placeholder="${aiServer?.hasApiKey && !d.clearApiKey ? "Leave blank to keep saved key" : "Paste API key"}" autocomplete="off">
+            ${aiServer?.hasApiKey && !d.clearApiKey ? `<button type="button" data-act="clear-key">Clear key</button>` : ""}
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="ai-model">Model</label>
+          <div class="field-row">
+            <input id="ai-model" value="${esc(d.model)}" placeholder="e.g. gpt-4o-mini, claude-3-5-haiku-latest, gemini-2.5-flash">
+            <button type="button" data-act="browse-models" ${aiBusy ? "disabled" : ""}>Browse models</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="ai-embeddingModel">Embedding model (optional, for “What next?” recommendations)</label>
+          <div class="field-row">
+            <input id="ai-embeddingModel" value="${esc(d.embeddingModel)}" placeholder="e.g. text-embedding-3-small, text-embedding-004">
+            <button type="button" data-act="browse-embed-models" ${aiBusy ? "disabled" : ""}>Browse</button>
+          </div>
+        </div>
+
+        ${picker}
+
+        <div class="field-row">
+          <button type="button" class="primary-btn" data-act="save-ai" ${aiBusy ? "disabled" : ""}>Save</button>
+          <button type="button" data-act="test-ai" ${aiBusy ? "disabled" : ""}>Test connection</button>
+        </div>
+
+        <div class="note">
+          <b>Privacy:</b> Book excerpts and chapter summaries are sent to the provider above to generate Recaps, X-Ray entries and answers. For full privacy on your own hardware, point OpenAI-compatible to a local <b>Ollama</b> or <b>LM Studio</b> server.
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="sec"><span>Features &amp; Limits</span></div>
+      <div class="panel">
+        <div class="grid2">
+          <label class="check"><input id="ai-feat-recap" type="checkbox" ${d.features.recap ? "checked" : ""}> Recap (“Previously on…”)</label>
+          <label class="check"><input id="ai-feat-xray" type="checkbox" ${d.features.xray ? "checked" : ""}> X-Ray (people, places, terms)</label>
+          <label class="check"><input id="ai-feat-ask" type="checkbox" ${d.features.ask ? "checked" : ""}> Ask (explain, translate, define)</label>
+          <label class="check"><input id="ai-feat-recommend" type="checkbox" ${d.features.recommend ? "checked" : ""}> What next? (library recommendations)</label>
+        </div>
+
+        <div class="grid2">
+          <div class="field">
+            <label for="ai-access">Who may use AI</label>
+            <select id="ai-access">
+              <option value="everyone" ${d.access === "everyone" ? "selected" : ""}>Everyone</option>
+              <option value="admins" ${d.access === "admins" ? "selected" : ""}>Admins only</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ai-budget">Daily token budget per user (0 = unlimited)</label>
+            <input id="ai-budget" type="number" min="0" step="1000" value="${esc(d.dailyTokenBudget)}">
+          </div>
+          <div class="field">
+            <label for="ai-prebuild">Pre-build chapter summaries</label>
+            <select id="ai-prebuild">
+              <option value="off" ${d.prebuildSummaries === "off" ? "selected" : ""}>Off (build on demand)</option>
+              <option value="in-progress" ${d.prebuildSummaries === "in-progress" ? "selected" : ""}>Books in progress</option>
+              <option value="all" ${d.prebuildSummaries === "all" ? "selected" : ""}>All books with an EPUB</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ai-recapDays">Auto-show Recap after (days away)</label>
+            <input id="ai-recapDays" type="number" min="0" max="365" value="${esc(d.recapAfterDays)}">
+          </div>
+        </div>
+
+        <label class="check"><input id="ai-noEpub" type="checkbox" ${d.allowNoEpubRecap ? "checked" : ""}> Allow Recap for books without an EPUB (uses model memory; labeled as possibly containing spoilers)</label>
+
+        <div class="field-row">
+          <button type="button" class="primary-btn" data-act="save-ai" ${aiBusy ? "disabled" : ""}>Save</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="sec"><span>Token usage</span><button type="button" data-act="refresh-usage" ${aiBusy ? "disabled" : ""}>Refresh</button></div>
+      <div class="panel">
+        <div class="stats">
+          <div class="stat"><div class="sub">Today (${esc(u?.date || "")})</div><div class="num">${fmtTokens(u?.today?.totals?.totalTokens)}</div><div class="sub">${fmtTokens(u?.today?.totals?.requests)} requests</div></div>
+          <div class="stat"><div class="sub">Last 7 days</div><div class="num">${fmtTokens(u?.last7Days?.totals?.totalTokens)}</div><div class="sub">${fmtTokens(u?.last7Days?.totals?.requests)} requests</div></div>
+          <div class="stat"><div class="sub">Last 30 days</div><div class="num">${fmtTokens(u?.last30Days?.totals?.totalTokens)}</div><div class="sub">${fmtTokens(u?.last30Days?.totals?.requests)} requests</div></div>
+        </div>
+
+        ${featRows.length ? `
+          <table class="usage-table">
+            <thead><tr><th>Feature (30d)</th><th class="num">Requests</th><th class="num">Input</th><th class="num">Output</th><th class="num">Total</th></tr></thead>
+            <tbody>${featRows.map(([name, b]) => `<tr><td>${esc(name)}</td><td class="num">${fmtTokens(b.requests)}</td><td class="num">${fmtTokens(b.inputTokens)}</td><td class="num">${fmtTokens(b.outputTokens)}</td><td class="num">${fmtTokens(b.totalTokens)}</td></tr>`).join("")}</tbody>
+          </table>` : `<div class="muted">No AI usage recorded yet.</div>`}
+
+        ${userRows.length ? `
+          <table class="usage-table">
+            <thead><tr><th>User (30d)</th><th class="num">Requests</th><th class="num">Total tokens</th></tr></thead>
+            <tbody>${userRows.map(([, b]) => `<tr><td>${esc(b.username)}</td><td class="num">${fmtTokens(b.requests)}</td><td class="num">${fmtTokens(b.totalTokens)}</td></tr>`).join("")}</tbody>
+          </table>` : ""}
+      </div>
+    </div>
+  `
 }
 
 // Shelfmark lookups shown under a book: itemId => { loading, error, result }
@@ -294,10 +615,12 @@ function render() {
   $app.innerHTML = `
     <header>
       <h1>Read-along queue</h1>
-      <span class="muted">${esc(status)}</span>
-      ${data.canEdit && data.watching ? `<button data-act="scan" ${busy || data.scanning ? "disabled" : ""}>Check now</button>` : ""}
+      ${data.canEdit ? `<div class="tabs"><button class="tab ${view === "queue" ? "on" : ""}" data-tab="queue">Queue</button><button class="tab ${view === "ai" ? "on" : ""}" data-tab="ai">Settings → AI</button></div>` : ""}
+      ${view === "queue" ? `<span class="muted">${esc(status)}</span>` : ""}
+      ${view === "queue" && data.canEdit && data.watching ? `<button data-act="scan" ${busy || data.scanning ? "disabled" : ""}>Check now</button>` : ""}
       <button class="chip" data-act="logout">Sign out</button>
     </header>
+    ${view === "ai" && data.canEdit ? renderAiTab() : `
     ${data.lastScanError ? `<div class="error">Last check failed: ${esc(data.lastScanError)}</div>` : ""}
     ${error ? `<div class="error">${esc(error)}</div>` : ""}
     ${libraries.length > 1 ? `<div class="chips">${["all", ...libraries].map((l) => `<button class="chip ${l === library ? "on" : ""}" data-lib="${esc(l)}">${l === "all" ? "All" : esc(l)}</button>`).join("")}</div>` : ""}
@@ -328,17 +651,68 @@ function render() {
       ready.length ? `<span class="toggle" data-act="toggle-ready">${showReady ? "Hide" : "Show"} ▾</span>` : "")}
     ${skipped.length ? section("Skipped", skipped.map((b) =>
       row(b, { sub: meta(b, ["skipped " + ago(b.skippedAt)]), actions: btn("↺", "unskip:" + b.itemId, "Stop skipping") })), "") : ""}
+    `}
   `
 }
 
+$app.addEventListener("change", (e) => {
+  if (e.target.id === "ai-provider" && aiDraft) {
+    readAiForm()
+    aiDraft.baseUrl = aiDefaults[aiDraft.provider] || ""
+    aiModels = null
+    render()
+  }
+})
+
+$app.addEventListener("input", (e) => {
+  if (e.target.id === "ai-model-filter" && aiModels) {
+    aiModels.filter = e.target.value
+    const pos = e.target.selectionStart
+    render()
+    const el = document.getElementById("ai-model-filter")
+    if (el) { el.focus(); el.setSelectionRange(pos, pos) }
+  }
+})
+
 $app.addEventListener("click", (e) => {
+  const tab = e.target.closest("[data-tab]")
+  if (tab) {
+    view = tab.dataset.tab
+    if (view === "ai") return loadAi()
+    return render()
+  }
+  const preset = e.target.closest("[data-preset]")
+  if (preset && aiDraft) {
+    readAiForm()
+    const p = OPENAI_PRESETS[Number(preset.dataset.preset)]
+    if (p) {
+      aiDraft.baseUrl = p.url
+      if (p.model && !aiDraft.model) aiDraft.model = p.model
+      render()
+    }
+    return
+  }
+  const pick = e.target.closest("[data-pick-model]")
+  if (pick && aiDraft && aiModels) {
+    readAiForm()
+    aiDraft[aiModels.target] = pick.dataset.pickModel
+    aiModels = null
+    return render()
+  }
   const lib = e.target.closest("[data-lib]")
   if (lib) { library = lib.dataset.lib; return render() }
   const el = e.target.closest("[data-act]")
   if (!el || el.disabled) return
   const [action, id] = el.dataset.act.split(":")
   const enc = encodeURIComponent(id || "")
-  if (action === "logout") { saveTokens(null); data = null; return render() }
+  if (action === "logout") { saveTokens(null); data = null; view = "queue"; aiDraft = null; return render() }
+  if (action === "save-ai") return saveAi()
+  if (action === "test-ai") return testAi()
+  if (action === "browse-models") return browseModels("model")
+  if (action === "browse-embed-models") return browseModels("embeddingModel")
+  if (action === "close-models") { aiModels = null; return render() }
+  if (action === "clear-key" && aiDraft) { readAiForm(); aiDraft.apiKey = ""; aiDraft.clearApiKey = true; return render() }
+  if (action === "refresh-usage") return loadAi()
   if (action === "toggle-ready") { showReady = !showReady; return render() }
   if (action === "scan") return act("POST", "/watch/scan")
   if (action === "top") return act("PATCH", "/watch/" + enc, { top: true })

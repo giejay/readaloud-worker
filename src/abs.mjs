@@ -3,16 +3,10 @@
 import { existsSync } from "node:fs"
 
 import { config, toWorkerPath } from "./config.mjs"
-import { READALOUD_SUFFIX } from "./pipeline.mjs"
+import { HttpError } from "./http-error.mjs"
 
-export class HttpError extends Error {
-  /** @param {string} [code] a machine-readable reason, e.g. "no-epub" */
-  constructor(status, message, code) {
-    super(message)
-    this.status = status
-    this.code = code
-  }
-}
+export { HttpError }
+const READALOUD_SUFFIX = ".readaloud.epub"
 
 async function absFetch(path, token, init = {}) {
   if (!config.absUrl) throw new HttpError(500, "ABS_URL is not configured")
@@ -84,10 +78,36 @@ export async function getItemsInProgress(limit) {
 }
 
 /** All libraries the API key user can see: [{ id, name, mediaType }]. */
-export async function getLibraries() {
-  const res = await absFetch("/api/libraries", config.absApiKey)
+export async function getLibraries(token = config.absApiKey) {
+  const res = await absFetch("/api/libraries", token)
   if (!res.ok) throw new HttpError(502, `Audiobookshelf libraries returned ${res.status}`)
   return ((await res.json()).libraries ?? []).map((l) => ({ id: l.id, name: l.name, mediaType: l.mediaType }))
+}
+
+/** Full /api/me payload for a caller (includes mediaProgress for taste signals). */
+export async function getUserProfile(token) {
+  const res = await absFetch("/api/me", token)
+  if (res.status === 401 || res.status === 403) throw new HttpError(401, "Audiobookshelf rejected this token")
+  if (!res.ok) throw new HttpError(502, `Audiobookshelf /api/me returned ${res.status}`)
+  return res.json()
+}
+
+/** Fetches all items in one library using the caller's token (paginated). */
+export async function getLibraryItems(libraryId, token) {
+  const items = []
+  const limit = 200
+  let page = 0
+  while (true) {
+    const res = await absFetch(`/api/libraries/${encodeURIComponent(libraryId)}/items?limit=${limit}&page=${page}`, token)
+    if (!res.ok) throw new HttpError(502, `Audiobookshelf library items returned ${res.status}`)
+    const data = await res.json()
+    const batch = data.results ?? []
+    items.push(...batch)
+    const total = Number(data.total ?? items.length)
+    if (batch.length < limit || items.length >= total) break
+    page++
+  }
+  return items
 }
 
 /** A book's cover image as a fetch Response (for the queue page), via the API key. */
@@ -192,5 +212,52 @@ export function describeItem(item) {
     chapters: (media.chapters ?? []).map((c) => ({ start: c.start, end: c.end, title: c.title })),
     // null when Audiobookshelf has none: the build then reads the EPUB's own
     language: normalizeLanguage(media.metadata?.language),
+  }
+}
+
+/**
+ * Turns an expanded Audiobookshelf item into AI-companion metadata. Unlike
+ * describeItem(), audio is optional and a read-along EPUB is preferred when
+ * present (it carries sentence ids and sync.json). Returns epubPath: null for
+ * audio-only items so callers can decide whether to fall back.
+ */
+export function describeBookForAi(item) {
+  if (item.mediaType !== "book") throw new HttpError(422, "AI features are only available for books")
+  const media = item.media ?? {}
+  const meta = media.metadata ?? {}
+
+  const allEpubs = [
+    media.ebookFile?.metadata?.path,
+    ...(item.libraryFiles ?? []).filter((f) => f.fileType === "ebook").map((f) => f.metadata?.path),
+  ].filter((p, i, arr) => p && p.toLowerCase().endsWith(".epub") && !isBackup(p) && arr.indexOf(p) === i)
+
+  // Prefer the read-along EPUB (has sentence spans and sync.json), else any EPUB
+  const readaloud = allEpubs.find((p) => isReadaloud(p))
+  const plain = allEpubs.find((p) => !isReadaloud(p))
+  const chosenAbs = readaloud ?? plain ?? null
+  let epubPath = chosenAbs ? toWorkerPath(chosenAbs) : null
+  if (epubPath && !existsSync(epubPath)) {
+    // Fall back to the other EPUB if one isn't visible at the mapped path
+    const alt = readaloud && plain ? toWorkerPath(plain) : null
+    if (alt && existsSync(alt)) {
+      epubPath = alt
+    } else {
+      throw new HttpError(
+        500,
+        `the worker can't see ${epubPath} (Audiobookshelf path ${chosenAbs}); check the volume mount and PATH_MAP`,
+      )
+    }
+  }
+
+  return {
+    itemId: item.id,
+    title: meta.title ?? item.relPath ?? item.id,
+    author: meta.authorName ?? (meta.authors ?? []).map((a) => a.name).filter(Boolean).join(", "),
+    series: meta.seriesName ?? "",
+    description: meta.description ?? "",
+    duration: Number(media.duration) || 0,
+    language: normalizeLanguage(meta.language),
+    epubPath,
+    hasReadaloud: Boolean(epubPath && isReadaloud(epubPath)),
   }
 }

@@ -11,7 +11,8 @@
   "scripts": {
     "start": "node src/server.mjs",
     "build-one": "node src/cli.mjs",
-    "phase0": "node src/phase0.mjs"
+    "phase0": "node src/phase0.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "@storyteller/align": "0.2.18",

@@ -21,12 +21,31 @@
 //   GET    /watch/:itemId/ebooks[?provider=&bookId=]  EPUBs Shelfmark can find (admin)
 //   POST   /watch/:itemId/ebooks {"sourceId"}         download one, next to the book (admin)
 //   DELETE /watch/:itemId/ebooks                       forget a failed download (admin)
+//   GET    /ai/status                                  which AI features are on for this user
+//   GET    /ai/settings                                AI settings, key masked (admin)
+//   PUT    /ai/settings                                update AI settings (admin)
+//   POST   /ai/test                                    test provider connection (admin)
+//   POST   /ai/models                                  list available models (admin)
+//   GET    /ai/usage                                   token usage breakdown (admin)
+//   GET    /items/:id/position?pos=...                 resolve a reader/player position to text
+//   GET    /items/:id/recap?pos=...&length=short|long  spoiler-free "Previously on…" recap
+//   GET    /items/:id/xray?pos=...                     spoiler-free X-Ray (people, places, terms)
+//   POST   /items/:id/ask                              explain, translate, define or ask about the book
+//   POST   /recommend                                  "What next?" library recommendations
 
 import { readFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { Readable } from "node:stream"
 
-import { authenticate, describeItem, fetchCover, getItem, HttpError, login, refresh } from "./abs.mjs"
+import { authenticate, describeBookForAi, describeItem, fetchCover, getItem, HttpError, login, refresh } from "./abs.mjs"
+import { answerAsk } from "./ai/ask.mjs"
+import { loadBookIndex, resolvePosition, sliceUpTo } from "./ai/book-text.mjs"
+import { listModels, testConnection } from "./ai/provider.mjs"
+import { clearRecapCaches, generateRecap, resolveOutputLanguage } from "./ai/recap.mjs"
+import { recommendBooks } from "./ai/recommend.mjs"
+import { aiStatusForUser, DEFAULT_BASE_URLS, loadAiSettings, mergeAiSettings, publicAiSettings, requireAiAccess, saveAiSettings } from "./ai/settings.mjs"
+import { getUsageSummary, loadUsage, recordUsage } from "./ai/usage.mjs"
+import { clearXrayCaches, generateXray } from "./ai/xray.mjs"
 import { config } from "./config.mjs"
 import { cancel, enqueue, getJob, listJobs, loadJobs, publicJob, start } from "./jobs.mjs"
 import { finishSignIn, signInMethods, startSignIn } from "./sso.mjs"
@@ -36,8 +55,8 @@ const PAGE = readFileSync(new URL("./web/index.html", import.meta.url))
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept-Language",
   "Access-Control-Max-Age": "86400",
 }
 
@@ -73,6 +92,35 @@ const canSee = (user, job) => isAdmin(user) || job.requestedBy?.id === user.id
 
 function requireAdmin(user) {
   if (!isAdmin(user)) throw new HttpError(403, "only Audiobookshelf admins can change the queue")
+}
+
+function decodeItemId(raw) {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    throw new HttpError(400, "invalid itemId encoding")
+  }
+}
+
+function queryPosition(url) {
+  return (
+    url.searchParams.get("pos") || {
+      sentence: url.searchParams.get("sentence") || undefined,
+      cfi: url.searchParams.get("cfi") || undefined,
+      time: url.searchParams.get("time") ?? undefined,
+      fraction: url.searchParams.get("fraction") ?? undefined,
+    }
+  )
+}
+
+async function loadAiBook(itemId, token) {
+  const book = describeBookForAi(await getItem(itemId, token))
+  const bookIndex = book.epubPath
+    ? await loadBookIndex(book.itemId, book.epubPath, {
+        defaultLanguage: book.language || config.defaultLanguage,
+      })
+    : null
+  return { book, bookIndex }
 }
 
 async function handle(req, res) {
@@ -179,6 +227,142 @@ async function handle(req, res) {
     }
   }
 
+  if (path === "/ai/status" && req.method === "GET") {
+    return send(res, 200, aiStatusForUser(user))
+  }
+  if (path === "/ai/settings" && req.method === "GET") {
+    requireAdmin(user)
+    return send(res, 200, { settings: publicAiSettings(), defaults: DEFAULT_BASE_URLS })
+  }
+  if (path === "/ai/settings" && req.method === "PUT") {
+    requireAdmin(user)
+    const body = await readJson(req)
+    await saveAiSettings(body)
+    clearRecapCaches()
+    clearXrayCaches()
+    return send(res, 200, { settings: publicAiSettings() })
+  }
+  if (path === "/ai/test" && req.method === "POST") {
+    requireAdmin(user)
+    const body = await readJson(req)
+    const candidate = mergeAiSettings(body)
+    const result = await testConnection(candidate)
+    await recordUsage({
+      user,
+      feature: "test",
+      inputTokens: result.usage?.inputTokens ?? 0,
+      outputTokens: result.usage?.outputTokens ?? 0,
+    })
+    return send(res, 200, result)
+  }
+  if (path === "/ai/models" && req.method === "POST") {
+    requireAdmin(user)
+    const body = await readJson(req)
+    const candidate = mergeAiSettings(body)
+    const models = await listModels(candidate)
+    return send(res, 200, { models })
+  }
+  if (path === "/ai/usage" && req.method === "GET") {
+    requireAdmin(user)
+    return send(res, 200, getUsageSummary())
+  }
+
+  if (path === "/recommend" && req.method === "POST") {
+    const body = await readJson(req)
+    const language = resolveOutputLanguage(body.lang || url.searchParams.get("lang"), req.headers["accept-language"])
+    const result = await recommendBooks({
+      prompt: body.prompt ?? "",
+      chips: body.chips ?? [],
+      limit: body.limit ?? 6,
+      libraryId: body.libraryId || null,
+      language,
+      token,
+      user,
+    })
+    return send(res, 200, result)
+  }
+
+  const recapMatch = /^\/items\/([^/]+)\/recap$/.exec(path)
+  if (recapMatch && req.method === "GET") {
+    requireAiAccess(user, "recap")
+    const { book, bookIndex } = await loadAiBook(decodeItemId(recapMatch[1]), token)
+    const result = await generateRecap({
+      book,
+      bookIndex,
+      posInput: queryPosition(url),
+      length: url.searchParams.get("length") || "short",
+      format: url.searchParams.get("format") || "text",
+      language: resolveOutputLanguage(url.searchParams.get("lang"), req.headers["accept-language"]),
+      prepare: url.searchParams.get("prepare") || "sync",
+      user,
+    })
+    return send(res, result.status === "preparing" ? 202 : 200, result)
+  }
+
+  const xrayMatch = /^\/items\/([^/]+)\/xray$/.exec(path)
+  if (xrayMatch && req.method === "GET") {
+    requireAiAccess(user, "xray")
+    const { book, bookIndex } = await loadAiBook(decodeItemId(xrayMatch[1]), token)
+    const result = await generateXray({
+      book,
+      bookIndex,
+      posInput: queryPosition(url),
+      language: resolveOutputLanguage(url.searchParams.get("lang"), req.headers["accept-language"]),
+      prepare: url.searchParams.get("prepare") || "sync",
+      cachedOnly: url.searchParams.get("cachedOnly") === "true" || url.searchParams.get("cachedOnly") === "1",
+      user,
+    })
+    return send(res, result.status === "preparing" ? 202 : 200, result)
+  }
+
+  const askMatch = /^\/items\/([^/]+)\/ask$/.exec(path)
+  if (askMatch && req.method === "POST") {
+    requireAiAccess(user, "ask")
+    const itemId = decodeItemId(askMatch[1])
+    const body = await readJson(req)
+    const { book, bookIndex } = await loadAiBook(itemId, token)
+    const posInput = body.pos || {
+      sentence: body.sentence || undefined,
+      cfi: body.cfi || undefined,
+      time: body.time ?? undefined,
+      fraction: body.fraction ?? undefined,
+    }
+    const result = await answerAsk({
+      book,
+      bookIndex,
+      posInput,
+      selection: body.selection ?? null,
+      question: body.question ?? "",
+      mode: body.mode || "free",
+      format: body.format || "text",
+      language: resolveOutputLanguage(body.lang || url.searchParams.get("lang"), req.headers["accept-language"]),
+      history: body.history ?? [],
+      user,
+    })
+    return send(res, 200, result)
+  }
+
+  const posMatch = /^\/items\/([^/]+)\/position$/.exec(path)
+  if (posMatch && req.method === "GET") {
+    const { book, bookIndex } = await loadAiBook(decodeItemId(posMatch[1]), token)
+    if (!bookIndex) {
+      return send(res, 200, { itemId: book.itemId, title: book.title, hasEpub: false, hasSync: false, position: null })
+    }
+    const position = resolvePosition(bookIndex, queryPosition(url))
+    const slice = sliceUpTo(bookIndex, position.sentenceIndex, { recentWords: 80 })
+    return send(res, 200, {
+      itemId: book.itemId,
+      title: book.title,
+      hasEpub: true,
+      hasSync: bookIndex.hasSync,
+      language: bookIndex.language,
+      totalChapters: bookIndex.chapters.length,
+      totalSentences: bookIndex.sentences.length,
+      position,
+      recentPreview: slice.recentText,
+    })
+  }
+
   if (path === "/jobs" && req.method === "POST") {
     const { itemId, force = false } = await readJson(req)
     if (typeof itemId !== "string" || !itemId) throw new HttpError(400, "itemId is required")
@@ -208,6 +392,8 @@ async function handle(req, res) {
 }
 
 loadJobs()
+loadAiSettings()
+loadUsage()
 start()
 startWatcher()
 
