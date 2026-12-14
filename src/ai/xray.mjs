@@ -582,7 +582,6 @@ export async function generateXray(
       status: "preparing",
       done,
       total: completedChapters.length,
-      currentChapterTitle: job.currentChapterTitle || firstMissing.title,
       position,
     }
   }

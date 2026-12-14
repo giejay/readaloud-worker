@@ -276,7 +276,6 @@ export async function generateRecap(
       status: "preparing",
       done,
       total: completedChapters.length,
-      currentChapterTitle: job.currentChapterTitle || missing[0].title,
       position,
     }
   }
