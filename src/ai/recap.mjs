@@ -56,8 +56,38 @@ function rememberRecap(key, value) {
 }
 
 /**
+ * Extracts a JSON-escaped string value for `key` even when the overall JSON
+ * object was truncated before its closing quote/brace.
+ */
+function extractPartialJsonString(text, key) {
+  const re = new RegExp(`"${key}"\\s*:\\s*"`)
+  const m = re.exec(text)
+  if (!m) return ""
+  let i = m.index + m[0].length
+  let raw = ""
+  while (i < text.length) {
+    const ch = text[i]
+    if (ch === "\\") {
+      if (i + 1 >= text.length) break
+      raw += ch + text[i + 1]
+      i += 2
+      continue
+    }
+    if (ch === '"') break
+    raw += ch
+    i++
+  }
+  try {
+    return JSON.parse(`"${raw}"`).trim()
+  } catch {
+    return raw.replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim()
+  }
+}
+
+/**
  * Extracts `{ previously, whereYouLeftOff }` from an LLM JSON response, falling
- * back cleanly if the model wrapped JSON in code fences or returned plain prose.
+ * back cleanly if the model wrapped JSON in code fences, was truncated, or
+ * returned plain prose. Never exposes raw JSON syntax to the UI.
  */
 export function parseRecapJson(rawText) {
   const trimmed = String(rawText ?? "").trim()
@@ -84,6 +114,15 @@ export function parseRecapJson(rawText) {
       }
     } catch {
       // keep trying
+    }
+  }
+
+  // Truncated / slightly malformed JSON object: extract known string fields cleanly
+  if (/"previously"\s*:|"whereYouLeftOff"\s*:/.test(candidate)) {
+    const previously = extractPartialJsonString(candidate, "previously")
+    const whereYouLeftOff = extractPartialJsonString(candidate, "whereYouLeftOff")
+    if (previously || whereYouLeftOff) {
+      return { previously, whereYouLeftOff }
     }
   }
 
@@ -318,7 +357,8 @@ export async function generateRecap(
   const res = await completeFn({
     system,
     messages: [{ role: "user", content: userMsg }],
-    maxTokens: normFormat === "spoken" ? 240 : normLength === "long" ? 900 : 450,
+    // Generous ceiling so thinking/reasoning models never truncate mid-JSON
+    maxTokens: normFormat === "spoken" ? 700 : normLength === "long" ? 2800 : 1600,
     temperature: 0.3,
     json: true,
     signal,
@@ -392,7 +432,7 @@ async function generateNoEpubRecap(
   const res = await completeFn({
     system,
     messages: [{ role: "user", content: userMsg }],
-    maxTokens: format === "spoken" ? 240 : length === "long" ? 800 : 420,
+    maxTokens: format === "spoken" ? 700 : length === "long" ? 2600 : 1500,
     temperature: 0.3,
     json: true,
     signal,

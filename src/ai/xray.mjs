@@ -264,7 +264,7 @@ async function extractDeltaFromText({ bookTitle, sectionTitle, text, priorEntiti
   const res = await completeFn({
     system,
     messages: [{ role: "user", content: userMsg }],
-    maxTokens: 900,
+    maxTokens: 2500,
     temperature: 0.2,
     json: true,
     signal,
@@ -468,7 +468,7 @@ async function translateEntityDescriptions(entities, targetLangCode, { user, sig
       `Translate the values of this JSON object into ${langName}. ` +
       "Keep the exact same JSON keys and preserve character/place names as written. Return ONLY a valid JSON object.",
     messages: [{ role: "user", content: JSON.stringify(inputMap) }],
-    maxTokens: Math.min(2000, Math.max(400, all.length * 60)),
+    maxTokens: Math.min(4000, Math.max(1200, all.length * 80)),
     temperature: 0.1,
     json: true,
     signal,

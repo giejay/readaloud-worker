@@ -269,6 +269,10 @@ describe("Phase 2: chapter summarizer & spoiler-free Recap", () => {
       previously: "Para one.",
       whereYouLeftOff: "Para two.",
     })
+    assert.deepEqual(
+      parseRecapJson('{"previously": "Line one.\\n\\nLine two.", "whereYouLeftOff": "Cut off mid-sent'),
+      { previously: "Line one.\n\nLine two.", whereYouLeftOff: "Cut off mid-sent" },
+    )
     assert.equal(resolveOutputLanguage("", "nl-NL,nl;q=0.9,en;q=0.8"), "nl")
     assert.equal(resolveOutputLanguage("de", "en-US"), "de")
   })

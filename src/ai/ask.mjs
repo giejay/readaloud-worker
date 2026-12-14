@@ -245,7 +245,7 @@ export async function answerAsk(
   const res = await completeFn({
     system,
     messages,
-    maxTokens: normFormat === "spoken" ? 240 : 600,
+    maxTokens: normFormat === "spoken" ? 600 : 1500,
     temperature: normMode === "translate" ? 0.1 : 0.3,
     signal,
   })

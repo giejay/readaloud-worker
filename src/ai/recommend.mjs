@@ -625,7 +625,7 @@ export async function recommendBooks(
   const res = await completeFn({
     system,
     messages: [{ role: "user", content: userMsg }],
-    maxTokens: Math.min(1200, Math.max(400, cappedLimit * 90)),
+    maxTokens: Math.min(3000, Math.max(1200, cappedLimit * 150)),
     temperature: 0.4,
     json: true,
     signal,

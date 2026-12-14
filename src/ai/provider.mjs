@@ -550,7 +550,7 @@ export async function testConnection(settingsOverride, fetchImpl = globalThis.fe
   const result = await complete(
     {
       messages: [{ role: "user", content: "Reply with OK." }],
-      maxTokens: 16,
+      maxTokens: 128,
       temperature: 0,
       timeoutMs: DEFAULT_PROBE_TIMEOUT_MS,
     },

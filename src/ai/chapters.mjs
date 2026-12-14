@@ -142,7 +142,7 @@ async function summarizeTextChunk({ bookTitle, chapterTitle, text, partLabel, si
   return completeFn({
     system,
     messages: [{ role: "user", content: userMsg }],
-    maxTokens: 320,
+    maxTokens: 1000,
     temperature: 0.2,
     signal,
   })
@@ -229,7 +229,7 @@ export async function ensureChapterSummary(
         system:
           "Merge these sequential partial summaries of a single book chapter into one cohesive, factual 4-6 sentence summary. Plain text only, no headings or bullets.",
         messages: [{ role: "user", content: `Book: ${bookTitle}\nChapter: ${chapter.title}\n\n${partSummaries.join("\n\n")}` }],
-        maxTokens: 380,
+        maxTokens: 1200,
         temperature: 0.2,
         signal,
       })
