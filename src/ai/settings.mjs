@@ -106,7 +106,8 @@ function normalizeUrl(raw, fallback) {
 
 function urlOrigin(url) {
   try {
-    return new URL(url).origin
+    const parsed = new URL(url)
+    return parsed.origin && parsed.origin !== "null" ? parsed.origin : `${parsed.protocol}//${parsed.host}`
   } catch {
     return ""
   }

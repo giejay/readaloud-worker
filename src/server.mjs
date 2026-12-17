@@ -51,7 +51,7 @@ import { listModels, testConnection } from "./ai/provider.mjs"
 import { clearRecapCaches, generateRecap, resolveOutputLanguage } from "./ai/recap.mjs"
 import { recommendBooks } from "./ai/recommend.mjs"
 import { aiStatusForUser, DEFAULT_BASE_URLS, DEFAULT_VOICE_URLS, loadAiSettings, mergeAiSettings, publicAiSettings, requireAiAccess, saveAiSettings } from "./ai/settings.mjs"
-import { getUsageSummary, loadUsage, recordUsage } from "./ai/usage.mjs"
+import { checkBudget, getUsageSummary, loadUsage, recordUsage } from "./ai/usage.mjs"
 import {
   clearVoiceMemory,
   collectXrayHints,
@@ -353,6 +353,7 @@ async function handle(req, res) {
   }
   if (path === "/ai/speak" && req.method === "POST") {
     requireAiAccess(user)
+    checkBudget(user)
     const body = await readJson(req)
     const language = resolveOutputLanguage(body.lang || url.searchParams.get("lang"), req.headers["accept-language"])
     const result = await synthesizeSpeech({ text: body.text ?? "", language, signal: requestAbortSignal(res) })
@@ -362,6 +363,7 @@ async function handle(req, res) {
   }
   if (path === "/ai/transcribe" && req.method === "POST") {
     requireAiAccess(user, "ask")
+    checkBudget(user)
     const audioBuffer = await readBinary(req)
     const itemId = url.searchParams.get("itemId")
     let hintPrompt = ""

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 
+import { HttpError } from "../src/http-error.mjs"
 import {
   aiStatusForUser,
   defaultAiSettings,
@@ -347,6 +348,86 @@ test("handleVoiceAsk preserves 5-minute follow-up memory and handleVoiceRecap us
     assert.equal(recapRes.status, "preparing")
     assert.equal(recapRes.language, "nl")
     assert.match(recapRes.text, /achtergrond/i)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("handleVoiceAsk and handleVoiceRecap fall back to device TTS on transient 502 while respecting abort", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "voice-fallback-"))
+  try {
+    setUsagePath(join(dir, "usage.json"))
+    clearVoiceMemory()
+
+    const settings = defaultAiSettings()
+    settings.enabled = true
+    settings.model = "gpt-4o-mini"
+    settings.voice.stt = { provider: "wyoming", baseUrl: "tcp://127.0.0.1:10300", apiKey: "", model: "", language: "" }
+    settings.voice.tts = { provider: "wyoming", baseUrl: "tcp://127.0.0.1:10200", apiKey: "", model: "", voice: "nl_NL-rdh-medium", voicesByLang: {}, speed: 1.0 }
+    settings.voice.answerLanguage = "fixed"
+    settings.voice.language = "nl"
+
+    const user = { id: "u1", username: "giejay" }
+    const book = { itemId: "book-fallback", title: "Test Book", author: "Author", language: "en" }
+
+    const askRes = await handleVoiceAsk(
+      { audioBuffer: Buffer.from("wav"), book, bookIndex: null, posInput: { time: 10 }, uiLanguage: "nl", user, wantAudio: true },
+      {
+        settings,
+        checkBudget: () => ({ allowed: true }),
+        transcribeAudio: async () => ({ text: "Wie is de hoofdpersoon?", language: "nl" }),
+        answerAsk: async () => ({ answer: "De hoofdpersoon is Keith.", position: { chapterIndex: 0 }, spoilerSafe: true }),
+        synthesizeSpeech: async () => {
+          throw new HttpError(502, "Wyoming connection refused")
+        },
+      },
+    )
+    assert.equal(askRes.audio, null)
+    assert.equal(askRes.ttsProvider, "device")
+    assert.equal(askRes.ttsFallbackReason, "Wyoming connection refused")
+    assert.equal(askRes.answer, "De hoofdpersoon is Keith.")
+
+    const recapRes = await handleVoiceRecap(
+      { book, bookIndex: null, posInput: { time: 10 }, uiLanguage: "nl", user, wantAudio: true },
+      {
+        settings,
+        checkBudget: () => ({ allowed: true }),
+        generateRecap: async () => ({
+          status: "ready",
+          position: { chapterIndex: 0 },
+          spoilerSafe: true,
+          previously: "Eerder gebeurde dit.",
+          whereYouLeftOff: "Je bent hier gebleven.",
+        }),
+        synthesizeSpeech: async () => {
+          throw new HttpError(502, "Piper rebooting")
+        },
+      },
+    )
+    assert.equal(recapRes.audio, null)
+    assert.equal(recapRes.ttsProvider, "device")
+    assert.equal(recapRes.ttsFallbackReason, "Piper rebooting")
+    assert.equal(recapRes.text, "Eerder gebeurde dit. Je bent hier gebleven.")
+
+    // Aborted request must still propagate rather than silently falling back
+    const ac = new AbortController()
+    ac.abort(new Error("client disconnected"))
+    await assert.rejects(
+      () =>
+        handleVoiceAsk(
+          { audioBuffer: Buffer.from("wav"), book, bookIndex: null, posInput: { time: 10 }, uiLanguage: "nl", user, wantAudio: true, signal: ac.signal },
+          {
+            settings,
+            checkBudget: () => ({ allowed: true }),
+            transcribeAudio: async () => ({ text: "Hallo?", language: "nl" }),
+            answerAsk: async () => ({ answer: "Hoi.", position: { chapterIndex: 0 }, spoilerSafe: true }),
+            synthesizeSpeech: async () => {
+              throw new HttpError(499, "aborted")
+            },
+          },
+        ),
+      /aborted/,
+    )
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

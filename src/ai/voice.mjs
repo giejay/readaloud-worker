@@ -678,11 +678,18 @@ export async function handleVoiceAsk(
   let audio = null
   let audioContentType = null
   let ttsProvider = "device"
+  let ttsFallbackReason = null
   if (wantAudio && isTtsConfigured(settings)) {
-    const speech = await synthesizeFn({ text: askResult.answer, language, settings, signal })
-    audio = speech.audio
-    audioContentType = speech.contentType
-    ttsProvider = settings.voice.tts.provider
+    try {
+      const speech = await synthesizeFn({ text: askResult.answer, language, settings, signal })
+      audio = speech.audio
+      audioContentType = speech.contentType
+      ttsProvider = settings.voice.tts.provider
+    } catch (err) {
+      if (signal?.aborted) throw err
+      console.warn("Voice TTS failed, falling back to device TTS:", err.message)
+      ttsFallbackReason = err.message
+    }
   }
 
   return {
@@ -693,6 +700,7 @@ export async function handleVoiceAsk(
     position: askResult.position,
     spoilerSafe: askResult.spoilerSafe,
     ttsProvider,
+    ttsFallbackReason,
     audio,
     audioContentType,
   }
@@ -768,11 +776,18 @@ export async function handleVoiceRecap(
   let audio = null
   let audioContentType = null
   let ttsProvider = "device"
+  let ttsFallbackReason = null
   if (wantAudio && isTtsConfigured(settings)) {
-    const speech = await synthesizeFn({ text: spokenText, language, settings, signal })
-    audio = speech.audio
-    audioContentType = speech.contentType
-    ttsProvider = settings.voice.tts.provider
+    try {
+      const speech = await synthesizeFn({ text: spokenText, language, settings, signal })
+      audio = speech.audio
+      audioContentType = speech.contentType
+      ttsProvider = settings.voice.tts.provider
+    } catch (err) {
+      if (signal?.aborted) throw err
+      console.warn("Voice Recap TTS failed, falling back to device TTS:", err.message)
+      ttsFallbackReason = err.message
+    }
   }
 
   return {
@@ -782,6 +797,7 @@ export async function handleVoiceRecap(
     position,
     spoilerSafe,
     ttsProvider,
+    ttsFallbackReason,
     audio,
     audioContentType,
   }
