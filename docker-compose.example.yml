@@ -39,3 +39,28 @@ services:
       - ./readaloud/models:/root/.local/share/ghost-story
     # one book uses every core it gets; cap it so the rest of the host stays responsive
     cpus: 6
+
+  # Optional: self-hosted Voice / Car Mode (STT + TTS) via the Wyoming protocol.
+  # If you already run Piper / Whisper in Home Assistant, you can point
+  # Settings -> AI -> Voice directly at tcp://<homeassistant-ip>:10200 / :10300
+  # instead of running these containers.
+  #
+  # wyoming-piper:
+  #   image: rhasspy/wyoming-piper:latest
+  #   container_name: wyoming-piper
+  #   restart: unless-stopped
+  #   command: ["--voice", "en_US-lessac-medium"]
+  #   volumes:
+  #     - ./readaloud/piper-data:/data
+  #   ports:
+  #     - "10200:10200"
+  #
+  # wyoming-whisper:
+  #   image: rhasspy/wyoming-whisper:latest
+  #   container_name: wyoming-whisper
+  #   restart: unless-stopped
+  #   command: ["--model", "small-int8", "--language", "auto"]
+  #   volumes:
+  #     - ./readaloud/whisper-data:/data
+  #   ports:
+  #     - "10300:10300"

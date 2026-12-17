@@ -102,6 +102,13 @@ let aiUsage = null
 let aiBusy = false
 let aiMsg = null // { ok: boolean, text: string }
 let aiModels = null // { target: "model"|"embeddingModel", items: [], filter: "", loading: false, error: null }
+let voiceMsg = null // { ok: boolean, text: string }
+let wyomingVoices = null // { items: [], loading: false, error: null }
+let voiceTestAudio = null
+let aiVoiceDefaults = {
+  stt: { off: "", wyoming: "tcp://homeassistant:10300", openai: "https://api.groq.com/openai/v1" },
+  tts: { device: "", wyoming: "tcp://homeassistant:10200", openai: "https://api.openai.com/v1" },
+}
 
 const OPENAI_PRESETS = [
   { label: "OpenAI", url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
@@ -110,6 +117,20 @@ const OPENAI_PRESETS = [
   { label: "DeepSeek", url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
   { label: "Ollama", url: "http://localhost:11434/v1", model: "" },
   { label: "LM Studio", url: "http://localhost:1234/v1", model: "" },
+]
+
+const STT_PRESETS = [
+  { label: "HA Whisper (Wyoming)", provider: "wyoming", url: "tcp://homeassistant:10300", model: "" },
+  { label: "Groq Whisper", provider: "openai", url: "https://api.groq.com/openai/v1", model: "whisper-large-v3-turbo" },
+  { label: "Speaches (local)", provider: "openai", url: "http://speaches:8000/v1", model: "Systran/faster-whisper-small" },
+  { label: "OpenAI Whisper", provider: "openai", url: "https://api.openai.com/v1", model: "whisper-1" },
+]
+
+const TTS_PRESETS = [
+  { label: "HA Piper (Wyoming)", provider: "wyoming", url: "tcp://homeassistant:10200", model: "", voice: "" },
+  { label: "Kokoro-FastAPI", provider: "openai", url: "http://kokoro:8880/v1", model: "kokoro", voice: "af_heart" },
+  { label: "Speaches (local)", provider: "openai", url: "http://speaches:8000/v1", model: "speaches-ai/Kokoro-82M-v1.0-ONNX", voice: "af_heart" },
+  { label: "OpenAI TTS", provider: "openai", url: "https://api.openai.com/v1", model: "tts-1", voice: "alloy" },
 ]
 
 const $app = document.getElementById("app")
@@ -136,19 +157,18 @@ function saveTokens(t) {
   else localStorage.removeItem(TOKENS_KEY)
 }
 
-async function api(method, path, body, retried) {
+async function authFetch(method, path, body, retried) {
   const res = await fetch(path, {
     method,
     headers: { "Content-Type": "application/json", ...(tokens ? { Authorization: "Bearer " + tokens.accessToken } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (res.status === 401 && !retried && tokens?.refreshToken) {
-    // the access token expired: trade the refresh token for a new one, once
     const r = await fetch("/auth/refresh", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ refreshToken: tokens.refreshToken }) })
     if (r.ok) {
       const t = await r.json()
       saveTokens({ accessToken: t.accessToken, refreshToken: t.refreshToken || tokens.refreshToken })
-      return api(method, path, body, true)
+      return authFetch(method, path, body, true)
     }
   }
   if (res.status === 401) {
@@ -156,6 +176,11 @@ async function api(method, path, body, retried) {
     render()
     throw new Error("signed out")
   }
+  return res
+}
+
+async function api(method, path, body, retried) {
+  const res = await authFetch(method, path, body, retried)
   const json = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(json.error || res.statusText)
   return json
@@ -177,16 +202,71 @@ async function load() {
   pollTimer = setTimeout(load, active ? 10_000 : 60_000)
 }
 
+function formatVoicesByLang(map) {
+  return Object.entries(map || {}).map(([k, v]) => `${k}=${v}`).join("\n")
+}
+
+function parseVoicesByLang(text) {
+  const out = {}
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const eq = trimmed.indexOf("=")
+    if (eq <= 0) continue
+    const lang = trimmed.slice(0, eq).trim()
+    const voice = trimmed.slice(eq + 1).trim()
+    if (lang && voice) out[lang] = voice
+  }
+  return out
+}
+
+function makeAiDraft(s) {
+  const v = s.voice || {}
+  const stt = v.stt || {}
+  const tts = v.tts || {}
+  return {
+    ...s,
+    features: { ...s.features },
+    apiKey: "",
+    clearApiKey: false,
+    voice: {
+      answerLanguage: v.answerLanguage || "speech",
+      language: v.language || "",
+      stt: {
+        provider: stt.provider || "off",
+        baseUrl: stt.baseUrl || "",
+        apiKey: "",
+        clearApiKey: false,
+        model: stt.model || "",
+        language: stt.language || "",
+      },
+      tts: {
+        provider: tts.provider || "device",
+        baseUrl: tts.baseUrl || "",
+        apiKey: "",
+        clearApiKey: false,
+        model: tts.model || "tts-1",
+        voice: tts.voice || "",
+        voicesByLangText: formatVoicesByLang(tts.voicesByLang),
+        speed: tts.speed ?? 1.0,
+      },
+    },
+  }
+}
+
 async function loadAi() {
   aiBusy = true
   render()
   try {
     const [cfg, usage] = await Promise.all([api("GET", "/ai/settings"), api("GET", "/ai/usage")])
     aiDefaults = cfg.defaults || aiDefaults
+    aiVoiceDefaults = cfg.voiceDefaults || aiVoiceDefaults
     aiServer = cfg.settings
-    aiDraft = { ...cfg.settings, features: { ...cfg.settings.features }, apiKey: "", clearApiKey: false }
+    aiDraft = makeAiDraft(cfg.settings)
     aiUsage = usage
     aiMsg = null
+    voiceMsg = null
+    wyomingVoices = null
   } catch (e) {
     aiMsg = { ok: false, text: e.message }
   } finally {
@@ -216,10 +296,58 @@ function readAiForm() {
   aiDraft.prebuildSummaries = $("ai-prebuild").value
   aiDraft.recapAfterDays = Math.max(0, parseInt($("ai-recapDays").value || "3", 10) || 0)
   aiDraft.allowNoEpubRecap = $("ai-noEpub").checked
+
+  if ($("voice-answerLang")) {
+    const v = aiDraft.voice
+    v.answerLanguage = $("voice-answerLang").value
+    v.language = $("voice-lang").value.trim()
+    v.stt.provider = $("stt-provider").value
+    if ($("stt-baseUrl")) v.stt.baseUrl = $("stt-baseUrl").value.trim()
+    if ($("stt-apiKey")) v.stt.apiKey = $("stt-apiKey").value
+    if ($("stt-model")) v.stt.model = $("stt-model").value.trim()
+    if ($("stt-lang")) v.stt.language = $("stt-lang").value.trim()
+
+    v.tts.provider = $("tts-provider").value
+    if ($("tts-baseUrl")) v.tts.baseUrl = $("tts-baseUrl").value.trim()
+    if ($("tts-apiKey")) v.tts.apiKey = $("tts-apiKey").value
+    if ($("tts-model")) v.tts.model = $("tts-model").value.trim()
+    if ($("tts-voice")) v.tts.voice = $("tts-voice").value.trim()
+    if ($("tts-voicesByLang")) v.tts.voicesByLangText = $("tts-voicesByLang").value
+    if ($("tts-speed")) v.tts.speed = Math.min(2.0, Math.max(0.5, parseFloat($("tts-speed").value || "1") || 1.0))
+  }
 }
 
 function aiPayload() {
   readAiForm()
+  const v = aiDraft.voice
+  const sttPayload = {
+    provider: v.stt.provider,
+    baseUrl: v.stt.baseUrl,
+    model: v.stt.model,
+    language: v.stt.language,
+  }
+  if (v.stt.apiKey.trim()) {
+    v.stt.clearApiKey = false
+    sttPayload.apiKey = v.stt.apiKey.trim()
+  } else if (v.stt.clearApiKey) {
+    sttPayload.clearApiKey = true
+  }
+
+  const ttsPayload = {
+    provider: v.tts.provider,
+    baseUrl: v.tts.baseUrl,
+    model: v.tts.model,
+    voice: v.tts.voice,
+    voicesByLang: parseVoicesByLang(v.tts.voicesByLangText),
+    speed: v.tts.speed,
+  }
+  if (v.tts.apiKey.trim()) {
+    v.tts.clearApiKey = false
+    ttsPayload.apiKey = v.tts.apiKey.trim()
+  } else if (v.tts.clearApiKey) {
+    ttsPayload.clearApiKey = true
+  }
+
   const p = {
     enabled: aiDraft.enabled,
     provider: aiDraft.provider,
@@ -232,6 +360,12 @@ function aiPayload() {
     prebuildSummaries: aiDraft.prebuildSummaries,
     recapAfterDays: aiDraft.recapAfterDays,
     allowNoEpubRecap: aiDraft.allowNoEpubRecap,
+    voice: {
+      answerLanguage: v.answerLanguage,
+      language: v.language,
+      stt: sttPayload,
+      tts: ttsPayload,
+    },
   }
   if (aiDraft.apiKey.trim()) {
     aiDraft.clearApiKey = false
@@ -245,12 +379,13 @@ function aiPayload() {
 async function saveAi() {
   aiBusy = true
   aiMsg = null
+  voiceMsg = null
   const body = aiPayload()
   render()
   try {
     const res = await api("PUT", "/ai/settings", body)
     aiServer = res.settings
-    aiDraft = { ...res.settings, features: { ...res.settings.features }, apiKey: "", clearApiKey: false }
+    aiDraft = makeAiDraft(res.settings)
     aiMsg = { ok: true, text: "Settings saved." }
   } catch (e) {
     aiMsg = { ok: false, text: e.message }
@@ -258,6 +393,65 @@ async function saveAi() {
     aiBusy = false
     render()
   }
+}
+
+async function testStt() {
+  aiBusy = true
+  voiceMsg = null
+  const body = aiPayload()
+  render()
+  try {
+    const res = await api("POST", "/ai/voice/test-stt", body)
+    voiceMsg = { ok: true, text: res.message || "STT connected." }
+  } catch (e) {
+    voiceMsg = { ok: false, text: e.message }
+  } finally {
+    aiBusy = false
+    render()
+  }
+}
+
+async function testTts() {
+  aiBusy = true
+  voiceMsg = null
+  const body = aiPayload()
+  render()
+  try {
+    const res = await authFetch("POST", "/ai/voice/test-tts", body)
+    if (!res.ok) {
+      const json = await res.json().catch(() => ({}))
+      throw new Error(json.error || res.statusText)
+    }
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    if (voiceTestAudio) {
+      voiceTestAudio.pause()
+      URL.revokeObjectURL(voiceTestAudio.src)
+    }
+    voiceTestAudio = new Audio(url)
+    voiceTestAudio.play().catch(() => {})
+    const voice = decodeURIComponent(res.headers.get("X-Voice") || "")
+    const lang = res.headers.get("X-Lectern-Language") || ""
+    voiceMsg = { ok: true, text: `Playing sample${voice ? ` (${voice})` : ""}${lang ? ` [${lang}]` : ""}.` }
+  } catch (e) {
+    voiceMsg = { ok: false, text: e.message }
+  } finally {
+    aiBusy = false
+    render()
+  }
+}
+
+async function browseWyomingVoices() {
+  const body = aiPayload()
+  wyomingVoices = { items: [], loading: true, error: null }
+  render()
+  try {
+    const res = await api("POST", "/ai/voice/voices", body)
+    wyomingVoices = { items: res.voices || [], loading: false, error: null }
+  } catch (e) {
+    wyomingVoices = { items: [], loading: false, error: e.message }
+  }
+  render()
 }
 
 async function testAi() {
@@ -426,6 +620,8 @@ function renderAiTab() {
       </div>
     </div>
 
+    ${renderVoiceCard(d)}
+
     <div class="card">
       <div class="sec"><span>Token usage</span><button type="button" data-act="refresh-usage" ${aiBusy ? "disabled" : ""}>Refresh</button></div>
       <div class="panel">
@@ -446,6 +642,155 @@ function renderAiTab() {
             <thead><tr><th>User (30d)</th><th class="num">Requests</th><th class="num">Total tokens</th></tr></thead>
             <tbody>${userRows.map(([, b]) => `<tr><td>${esc(b.username)}</td><td class="num">${fmtTokens(b.requests)}</td><td class="num">${fmtTokens(b.totalTokens)}</td></tr>`).join("")}</tbody>
           </table>` : ""}
+      </div>
+    </div>
+  `
+}
+
+function renderVoiceCard(d) {
+  const v = d.voice
+  const sv = aiServer?.voice || {}
+  const sttReady = Boolean(sv.stt?.configured)
+  const ttsReady = Boolean(sv.tts?.configured)
+  const badgeText = sttReady && ttsReady ? "STT + TTS" : sttReady ? "STT ready" : ttsReady ? "TTS ready" : "Device TTS"
+
+  const voicePicker = wyomingVoices
+    ? `<div class="model-picker">
+        <div class="field-row">
+          <span class="muted">Available Wyoming Piper voices</span>
+          <button type="button" data-act="close-voices">Close</button>
+        </div>
+        ${wyomingVoices.loading ? `<div class="muted">Querying Wyoming server…</div>` : wyomingVoices.error ? `<div class="error">${esc(wyomingVoices.error)}</div>` : wyomingVoices.items.length === 0 ? `<div class="muted">Server reported no voices (uses its configured default).</div>` : `<div class="model-list">${wyomingVoices.items.slice(0, 80).map((item) => `<button type="button" class="model-item" data-pick-voice="${esc(item.name)}"><span>${esc(item.name)}</span><span class="badge">${esc((item.languages || []).join(", "))}</span></button>`).join("")}</div>`}
+      </div>`
+    : ""
+
+  return `
+    <div class="card">
+      <div class="sec"><span>Voice / Car Mode (STT &amp; TTS)</span><span class="badge ${sttReady || ttsReady ? "ok" : ""}">${esc(badgeText)}</span></div>
+      <div class="panel">
+        ${voiceMsg ? `<div class="${voiceMsg.ok ? "ok-msg" : "error"}">${esc(voiceMsg.text)}</div>` : ""}
+
+        <div class="grid2">
+          <div class="field">
+            <label for="voice-answerLang">Voice answer language</label>
+            <select id="voice-answerLang">
+              <option value="speech" ${v.answerLanguage === "speech" ? "selected" : ""}>Match spoken language (Recap uses default/book)</option>
+              <option value="fixed" ${v.answerLanguage === "fixed" ? "selected" : ""}>Always fixed language below</option>
+              <option value="book" ${v.answerLanguage === "book" ? "selected" : ""}>Follow book language</option>
+              <option value="ui" ${v.answerLanguage === "ui" ? "selected" : ""}>Follow app UI language</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="voice-lang">Default / fixed language (optional, e.g. nl or en)</label>
+            <input id="voice-lang" value="${esc(v.language)}" placeholder="e.g. nl or en (blank = book language)">
+          </div>
+        </div>
+
+        <hr style="border:0;border-top:1px solid var(--line);margin:2px 0">
+
+        <div class="field">
+          <label for="stt-provider">Speech-to-Text (STT) — for asking questions by voice</label>
+          <select id="stt-provider">
+            <option value="off" ${v.stt.provider === "off" ? "selected" : ""}>Off</option>
+            <option value="wyoming" ${v.stt.provider === "wyoming" ? "selected" : ""}>Wyoming (Home Assistant wyoming-whisper)</option>
+            <option value="openai" ${v.stt.provider === "openai" ? "selected" : ""}>OpenAI-compatible HTTP (Groq Whisper, Speaches, OpenAI)</option>
+          </select>
+        </div>
+
+        <div class="chips" style="margin:0">${STT_PRESETS.map((p, i) => `<button type="button" class="chip" data-stt-preset="${i}">${esc(p.label)}</button>`).join("")}</div>
+
+        ${v.stt.provider !== "off" ? `
+          <div class="grid2">
+            <div class="field">
+              <label for="stt-baseUrl">${v.stt.provider === "wyoming" ? "Wyoming TCP address" : "Base URL"}</label>
+              <input id="stt-baseUrl" value="${esc(v.stt.baseUrl)}" placeholder="${v.stt.provider === "wyoming" ? "tcp://homeassistant:10300" : "https://api.groq.com/openai/v1"}">
+            </div>
+            <div class="field">
+              <label for="stt-model">Model ${v.stt.provider === "wyoming" ? "(optional)" : ""}</label>
+              <input id="stt-model" value="${esc(v.stt.model)}" placeholder="${v.stt.provider === "wyoming" ? "leave blank for server default" : "whisper-large-v3-turbo"}">
+            </div>
+          </div>
+          <div class="grid2">
+            ${v.stt.provider === "openai" ? `
+              <div class="field">
+                <label for="stt-apiKey">STT API Key ${sv.stt?.hasApiKey && !v.stt.clearApiKey ? `· <span class="badge ok">Saved (${esc(sv.stt.apiKeyHint)})</span>` : "· optional for local servers"}</label>
+                <div class="field-row">
+                  <input id="stt-apiKey" type="password" value="${esc(v.stt.apiKey)}" placeholder="${sv.stt?.hasApiKey && !v.stt.clearApiKey ? "Leave blank to keep saved key" : "Paste API key"}" autocomplete="off">
+                  ${sv.stt?.hasApiKey && !v.stt.clearApiKey ? `<button type="button" data-act="clear-stt-key">Clear</button>` : ""}
+                </div>
+              </div>` : ""}
+            <div class="field">
+              <label for="stt-lang">Spoken language hint (blank = auto-detect)</label>
+              <input id="stt-lang" value="${esc(v.stt.language)}" placeholder="blank = auto-detect (recommended)">
+            </div>
+          </div>
+          <div class="field-row">
+            <button type="button" data-act="test-stt" ${aiBusy ? "disabled" : ""}>Test STT</button>
+          </div>
+        ` : ""}
+
+        <hr style="border:0;border-top:1px solid var(--line);margin:2px 0">
+
+        <div class="field">
+          <label for="tts-provider">Text-to-Speech (TTS) — for reading Recaps &amp; Answers aloud</label>
+          <select id="tts-provider">
+            <option value="device" ${v.tts.provider === "device" ? "selected" : ""}>On-device Android TTS (free, zero server setup)</option>
+            <option value="wyoming" ${v.tts.provider === "wyoming" ? "selected" : ""}>Wyoming (Home Assistant wyoming-piper)</option>
+            <option value="openai" ${v.tts.provider === "openai" ? "selected" : ""}>OpenAI-compatible HTTP (Kokoro-FastAPI, Speaches, OpenAI)</option>
+          </select>
+        </div>
+
+        <div class="chips" style="margin:0">${TTS_PRESETS.map((p, i) => `<button type="button" class="chip" data-tts-preset="${i}">${esc(p.label)}</button>`).join("")}</div>
+
+        ${v.tts.provider !== "device" ? `
+          <div class="grid2">
+            <div class="field">
+              <label for="tts-baseUrl">${v.tts.provider === "wyoming" ? "Wyoming TCP address" : "Base URL"}</label>
+              <input id="tts-baseUrl" value="${esc(v.tts.baseUrl)}" placeholder="${v.tts.provider === "wyoming" ? "tcp://homeassistant:10200" : "http://kokoro:8880/v1"}">
+            </div>
+            <div class="field">
+              <label for="tts-voice">Default voice ${v.tts.provider === "wyoming" ? "(optional)" : ""}</label>
+              <div class="field-row">
+                <input id="tts-voice" value="${esc(v.tts.voice)}" placeholder="${v.tts.provider === "wyoming" ? "blank = Piper default, or e.g. en_US-lessac-medium" : "alloy or af_heart"}">
+                ${v.tts.provider === "wyoming" ? `<button type="button" data-act="browse-voices" ${aiBusy ? "disabled" : ""}>Browse</button>` : ""}
+              </div>
+            </div>
+          </div>
+          ${voicePicker}
+          <div class="grid2">
+            ${v.tts.provider === "openai" ? `
+              <div class="field">
+                <label for="tts-model">Model</label>
+                <input id="tts-model" value="${esc(v.tts.model)}" placeholder="tts-1 or kokoro">
+              </div>
+              <div class="field">
+                <label for="tts-apiKey">TTS API Key ${sv.tts?.hasApiKey && !v.tts.clearApiKey ? `· <span class="badge ok">Saved (${esc(sv.tts.apiKeyHint)})</span>` : "· optional for local servers"}</label>
+                <div class="field-row">
+                  <input id="tts-apiKey" type="password" value="${esc(v.tts.apiKey)}" placeholder="${sv.tts?.hasApiKey && !v.tts.clearApiKey ? "Leave blank to keep saved key" : "Paste API key"}" autocomplete="off">
+                  ${sv.tts?.hasApiKey && !v.tts.clearApiKey ? `<button type="button" data-act="clear-tts-key">Clear</button>` : ""}
+                </div>
+              </div>` : ""}
+            <div class="field">
+              <label for="tts-speed">Speaking speed (0.5 – 2.0)</label>
+              <input id="tts-speed" type="number" min="0.5" max="2.0" step="0.05" value="${esc(v.tts.speed)}">
+            </div>
+          </div>
+          <div class="field">
+            <label for="tts-voicesByLang">Per-language voice overrides (optional, one per line: <code>lang=voice</code>)</label>
+            <textarea id="tts-voicesByLang" rows="2" style="background:var(--bg);border:1px solid var(--line);color:var(--text);padding:7px 9px;border-radius:6px;font:inherit" placeholder="nl=nl_NL-rdh-medium&#10;en=en_US-lessac-medium">${esc(v.tts.voicesByLangText)}</textarea>
+          </div>
+          <div class="field-row">
+            <button type="button" data-act="test-tts" ${aiBusy ? "disabled" : ""}>Test TTS (play sample)</button>
+          </div>
+        ` : ""}
+
+        <div class="field-row">
+          <button type="button" class="primary-btn" data-act="save-ai" ${aiBusy ? "disabled" : ""}>Save</button>
+        </div>
+
+        <div class="note">
+          <b>Tip for Piper:</b> Each Piper voice is single-language. If you only run one Piper voice (for example Dutch <code>nl</code>), set <b>Voice answer language</b> to <b>Always fixed language</b> = <code>nl</code> so answers always match the voice. If you have multiple voices, list them in <b>Per-language voice overrides</b>.
+        </div>
       </div>
     </div>
   `
@@ -661,6 +1006,15 @@ $app.addEventListener("change", (e) => {
     aiDraft.baseUrl = aiDefaults[aiDraft.provider] || ""
     aiModels = null
     render()
+  } else if (e.target.id === "stt-provider" && aiDraft) {
+    readAiForm()
+    aiDraft.voice.stt.baseUrl = aiVoiceDefaults.stt[aiDraft.voice.stt.provider] || ""
+    render()
+  } else if (e.target.id === "tts-provider" && aiDraft) {
+    readAiForm()
+    aiDraft.voice.tts.baseUrl = aiVoiceDefaults.tts[aiDraft.voice.tts.provider] || ""
+    wyomingVoices = null
+    render()
   }
 })
 
@@ -692,6 +1046,39 @@ $app.addEventListener("click", (e) => {
     }
     return
   }
+  const sttPreset = e.target.closest("[data-stt-preset]")
+  if (sttPreset && aiDraft) {
+    readAiForm()
+    const p = STT_PRESETS[Number(sttPreset.dataset.sttPreset)]
+    if (p) {
+      aiDraft.voice.stt.provider = p.provider
+      aiDraft.voice.stt.baseUrl = p.url
+      aiDraft.voice.stt.model = p.model
+      render()
+    }
+    return
+  }
+  const ttsPreset = e.target.closest("[data-tts-preset]")
+  if (ttsPreset && aiDraft) {
+    readAiForm()
+    const p = TTS_PRESETS[Number(ttsPreset.dataset.ttsPreset)]
+    if (p) {
+      aiDraft.voice.tts.provider = p.provider
+      aiDraft.voice.tts.baseUrl = p.url
+      aiDraft.voice.tts.model = p.model
+      if (p.voice !== undefined) aiDraft.voice.tts.voice = p.voice
+      wyomingVoices = null
+      render()
+    }
+    return
+  }
+  const pickVoice = e.target.closest("[data-pick-voice]")
+  if (pickVoice && aiDraft) {
+    readAiForm()
+    aiDraft.voice.tts.voice = pickVoice.dataset.pickVoice
+    wyomingVoices = null
+    return render()
+  }
   const pick = e.target.closest("[data-pick-model]")
   if (pick && aiDraft && aiModels) {
     readAiForm()
@@ -712,6 +1099,12 @@ $app.addEventListener("click", (e) => {
   if (action === "browse-embed-models") return browseModels("embeddingModel")
   if (action === "close-models") { aiModels = null; return render() }
   if (action === "clear-key" && aiDraft) { readAiForm(); aiDraft.apiKey = ""; aiDraft.clearApiKey = true; return render() }
+  if (action === "clear-stt-key" && aiDraft) { readAiForm(); aiDraft.voice.stt.apiKey = ""; aiDraft.voice.stt.clearApiKey = true; return render() }
+  if (action === "clear-tts-key" && aiDraft) { readAiForm(); aiDraft.voice.tts.apiKey = ""; aiDraft.voice.tts.clearApiKey = true; return render() }
+  if (action === "test-stt") return testStt()
+  if (action === "test-tts") return testTts()
+  if (action === "browse-voices") return browseWyomingVoices()
+  if (action === "close-voices") { wyomingVoices = null; return render() }
   if (action === "refresh-usage") return loadAi()
   if (action === "toggle-ready") { showReady = !showReady; return render() }
   if (action === "scan") return act("POST", "/watch/scan")

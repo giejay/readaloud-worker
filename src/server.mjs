@@ -27,10 +27,17 @@
 //   POST   /ai/test                                    test provider connection (admin)
 //   POST   /ai/models                                  list available models (admin)
 //   GET    /ai/usage                                   token usage breakdown (admin)
+//   POST   /ai/voice/test-stt                          test STT connection (admin)
+//   POST   /ai/voice/test-tts                          test TTS and return sample audio (admin)
+//   POST   /ai/voice/voices                            list voices from Wyoming TTS (admin)
+//   POST   /ai/speak                                   synthesize text to MP3 via server TTS
+//   POST   /ai/transcribe                              transcribe spoken audio via server STT
 //   GET    /items/:id/position?pos=...                 resolve a reader/player position to text
 //   GET    /items/:id/recap?pos=...&length=short|long  spoiler-free "Previously on…" recap
 //   GET    /items/:id/xray?pos=...                     spoiler-free X-Ray (people, places, terms)
 //   POST   /items/:id/ask                              explain, translate, define or ask about the book
+//   POST   /items/:id/voice/ask?pos=...                hands-free Voice Ask (audio -> answer / MP3)
+//   GET    /items/:id/voice/recap?pos=...              hands-free Voice Recap (recap -> MP3 / JSON)
 //   POST   /recommend                                  "What next?" library recommendations
 
 import { readFileSync } from "node:fs"
@@ -43,8 +50,19 @@ import { loadBookIndex, resolvePosition, sliceUpTo } from "./ai/book-text.mjs"
 import { listModels, testConnection } from "./ai/provider.mjs"
 import { clearRecapCaches, generateRecap, resolveOutputLanguage } from "./ai/recap.mjs"
 import { recommendBooks } from "./ai/recommend.mjs"
-import { aiStatusForUser, DEFAULT_BASE_URLS, loadAiSettings, mergeAiSettings, publicAiSettings, requireAiAccess, saveAiSettings } from "./ai/settings.mjs"
+import { aiStatusForUser, DEFAULT_BASE_URLS, DEFAULT_VOICE_URLS, loadAiSettings, mergeAiSettings, publicAiSettings, requireAiAccess, saveAiSettings } from "./ai/settings.mjs"
 import { getUsageSummary, loadUsage, recordUsage } from "./ai/usage.mjs"
+import {
+  clearVoiceMemory,
+  collectXrayHints,
+  handleVoiceAsk,
+  handleVoiceRecap,
+  listWyomingVoices,
+  synthesizeSpeech,
+  testSttConnection,
+  testTtsConnection,
+  transcribeAudio,
+} from "./ai/voice.mjs"
 import { clearXrayCaches, generateXray } from "./ai/xray.mjs"
 import { config } from "./config.mjs"
 import { cancel, enqueue, getJob, listJobs, loadJobs, publicJob, start } from "./jobs.mjs"
@@ -56,13 +74,50 @@ const PAGE = readFileSync(new URL("./web/index.html", import.meta.url))
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept-Language",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Accept-Language",
+  "Access-Control-Expose-Headers": "X-Lectern-Transcript, X-Lectern-Answer, X-Lectern-Language, X-Lectern-Status, X-Lectern-Tts, X-Voice",
   "Access-Control-Max-Age": "86400",
 }
+
+const MAX_AUDIO_UPLOAD_BYTES = 10 * 1024 * 1024 // 10 MB (~5 min WAV or ~15 min M4A)
 
 function send(res, status, body) {
   res.writeHead(status, { ...CORS, "Content-Type": "application/json" })
   res.end(body === undefined ? "" : JSON.stringify(body))
+}
+
+function sendBinary(res, status, buffer, contentType, extraHeaders = {}) {
+  res.writeHead(status, {
+    ...CORS,
+    "Content-Type": contentType,
+    "Content-Length": String(buffer.length),
+    "Cache-Control": "no-store",
+    ...extraHeaders,
+  })
+  res.end(buffer)
+}
+
+function requestAbortSignal(res) {
+  const ac = new AbortController()
+  res.on("close", () => {
+    if (!res.writableEnded) ac.abort()
+  })
+  return ac.signal
+}
+
+function encodeHeaderText(text, maxChars = 3000) {
+  return encodeURIComponent(String(text ?? "").slice(0, maxChars))
+}
+
+async function readBinary(req, maxBytes = MAX_AUDIO_UPLOAD_BYTES) {
+  const chunks = []
+  let total = 0
+  for await (const chunk of req) {
+    total += chunk.length
+    if (total > maxBytes) throw new HttpError(413, "audio upload too large (max 10 MB)")
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks, total)
 }
 
 function redirect(res, location) {
@@ -232,7 +287,7 @@ async function handle(req, res) {
   }
   if (path === "/ai/settings" && req.method === "GET") {
     requireAdmin(user)
-    return send(res, 200, { settings: publicAiSettings(), defaults: DEFAULT_BASE_URLS })
+    return send(res, 200, { settings: publicAiSettings(), defaults: DEFAULT_BASE_URLS, voiceDefaults: DEFAULT_VOICE_URLS })
   }
   if (path === "/ai/settings" && req.method === "PUT") {
     requireAdmin(user)
@@ -240,6 +295,7 @@ async function handle(req, res) {
     await saveAiSettings(body)
     clearRecapCaches()
     clearXrayCaches()
+    clearVoiceMemory()
     return send(res, 200, { settings: publicAiSettings() })
   }
   if (path === "/ai/test" && req.method === "POST") {
@@ -265,6 +321,65 @@ async function handle(req, res) {
   if (path === "/ai/usage" && req.method === "GET") {
     requireAdmin(user)
     return send(res, 200, getUsageSummary())
+  }
+  if (path === "/ai/voice/test-stt" && req.method === "POST") {
+    requireAdmin(user)
+    const body = await readJson(req)
+    const candidate = mergeAiSettings(body)
+    return send(res, 200, await testSttConnection(candidate))
+  }
+  if (path === "/ai/voice/test-tts" && req.method === "POST") {
+    requireAdmin(user)
+    const body = await readJson(req)
+    const candidate = mergeAiSettings(body)
+    const result = await testTtsConnection(candidate, {
+      language: body.testLanguage || "",
+      text: body.testText || "",
+    })
+    return sendBinary(res, 200, result.audio, result.contentType, {
+      "X-Voice": encodeHeaderText(result.voice || "", 200),
+      "X-Lectern-Language": result.language || "en",
+    })
+  }
+  if (path === "/ai/voice/voices" && req.method === "POST") {
+    requireAdmin(user)
+    const body = await readJson(req)
+    const candidate = mergeAiSettings(body)
+    if (candidate.voice?.tts?.provider !== "wyoming" || !candidate.voice?.tts?.baseUrl) {
+      throw new HttpError(400, "Wyoming TTS endpoint is required to list voices")
+    }
+    const voices = await listWyomingVoices(candidate.voice.tts.baseUrl)
+    return send(res, 200, { voices })
+  }
+  if (path === "/ai/speak" && req.method === "POST") {
+    requireAiAccess(user)
+    const body = await readJson(req)
+    const language = resolveOutputLanguage(body.lang || url.searchParams.get("lang"), req.headers["accept-language"])
+    const result = await synthesizeSpeech({ text: body.text ?? "", language, signal: requestAbortSignal(res) })
+    return sendBinary(res, 200, result.audio, result.contentType, {
+      "X-Voice": encodeHeaderText(result.voice || "", 200),
+    })
+  }
+  if (path === "/ai/transcribe" && req.method === "POST") {
+    requireAiAccess(user, "ask")
+    const audioBuffer = await readBinary(req)
+    const itemId = url.searchParams.get("itemId")
+    let hintPrompt = ""
+    if (itemId) {
+      try {
+        const { book, bookIndex } = await loadAiBook(itemId, token)
+        hintPrompt = await collectXrayHints(book, bookIndex, queryPosition(url))
+      } catch {
+        // best-effort hints
+      }
+    }
+    const result = await transcribeAudio({
+      audioBuffer,
+      contentType: req.headers["content-type"] || "audio/wav",
+      hintPrompt,
+      signal: requestAbortSignal(res),
+    })
+    return send(res, 200, result)
   }
 
   if (path === "/recommend" && req.method === "POST") {
@@ -313,6 +428,66 @@ async function handle(req, res) {
       user,
     })
     return send(res, result.status === "preparing" ? 202 : 200, result)
+  }
+
+  const voiceAskMatch = /^\/items\/([^/]+)\/voice\/ask$/.exec(path)
+  if (voiceAskMatch && req.method === "POST") {
+    requireAiAccess(user, "ask")
+    const itemId = decodeItemId(voiceAskMatch[1])
+    const audioBuffer = await readBinary(req)
+    const { book, bookIndex } = await loadAiBook(itemId, token)
+    const accept = String(req.headers.accept ?? "").toLowerCase()
+    const wantAudio = accept.includes("audio/") || url.searchParams.get("audio") === "1"
+    const result = await handleVoiceAsk({
+      audioBuffer,
+      contentType: req.headers["content-type"] || "audio/wav",
+      book,
+      bookIndex,
+      posInput: queryPosition(url),
+      uiLanguage: resolveOutputLanguage(url.searchParams.get("lang"), req.headers["accept-language"]),
+      user,
+      wantAudio,
+      signal: requestAbortSignal(res),
+    })
+    if (wantAudio && result.audio) {
+      return sendBinary(res, 200, result.audio, result.audioContentType || "audio/mpeg", {
+        "X-Lectern-Transcript": encodeHeaderText(result.transcript, 1000),
+        "X-Lectern-Answer": encodeHeaderText(result.answer, 3000),
+        "X-Lectern-Language": result.language || "en",
+        "X-Lectern-Tts": result.ttsProvider || "wyoming",
+      })
+    }
+    const { audio, audioContentType, ...jsonResult } = result
+    return send(res, 200, jsonResult)
+  }
+
+  const voiceRecapMatch = /^\/items\/([^/]+)\/voice\/recap$/.exec(path)
+  if (voiceRecapMatch && req.method === "GET") {
+    requireAiAccess(user, "recap")
+    const itemId = decodeItemId(voiceRecapMatch[1])
+    const { book, bookIndex } = await loadAiBook(itemId, token)
+    const accept = String(req.headers.accept ?? "").toLowerCase()
+    const wantAudio = accept.includes("audio/") || url.searchParams.get("audio") === "1"
+    const result = await handleVoiceRecap({
+      book,
+      bookIndex,
+      posInput: queryPosition(url),
+      length: url.searchParams.get("length") || "short",
+      uiLanguage: resolveOutputLanguage(url.searchParams.get("lang"), req.headers["accept-language"]),
+      user,
+      wantAudio,
+      signal: requestAbortSignal(res),
+    })
+    if (wantAudio && result.audio) {
+      return sendBinary(res, 200, result.audio, result.audioContentType || "audio/mpeg", {
+        "X-Lectern-Status": result.status,
+        "X-Lectern-Answer": encodeHeaderText(result.text, 3000),
+        "X-Lectern-Language": result.language || "en",
+        "X-Lectern-Tts": result.ttsProvider || "wyoming",
+      })
+    }
+    const { audio, audioContentType, ...jsonResult } = result
+    return send(res, 200, jsonResult)
   }
 
   const askMatch = /^\/items\/([^/]+)\/ask$/.exec(path)

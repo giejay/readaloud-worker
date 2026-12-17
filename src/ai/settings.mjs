@@ -8,16 +8,33 @@ import { join } from "node:path"
 
 import { HttpError } from "../http-error.mjs"
 import { config } from "../config.mjs"
+import { parseWyomingUrl } from "./wyoming.mjs"
 
 export const PROVIDERS = ["openai", "anthropic", "gemini"]
 export const ACCESS_LEVELS = ["everyone", "admins"]
 export const PREBUILD_MODES = ["off", "in-progress", "all"]
 export const FEATURE_NAMES = ["recap", "xray", "ask", "recommend"]
+export const STT_PROVIDERS = ["off", "wyoming", "openai"]
+export const TTS_PROVIDERS = ["device", "wyoming", "openai"]
+export const VOICE_ANSWER_LANGUAGES = ["speech", "fixed", "book", "ui"]
 
 export const DEFAULT_BASE_URLS = {
   openai: "https://api.openai.com/v1",
   anthropic: "https://api.anthropic.com",
   gemini: "https://generativelanguage.googleapis.com",
+}
+
+export const DEFAULT_VOICE_URLS = {
+  stt: {
+    off: "",
+    wyoming: "tcp://homeassistant:10300",
+    openai: "https://api.groq.com/openai/v1",
+  },
+  tts: {
+    device: "",
+    wyoming: "tcp://homeassistant:10200",
+    openai: "https://api.openai.com/v1",
+  },
 }
 
 export function defaultAiSettings() {
@@ -39,6 +56,26 @@ export function defaultAiSettings() {
     prebuildSummaries: "off",
     allowNoEpubRecap: false,
     recapAfterDays: 3,
+    voice: {
+      answerLanguage: "speech", // "speech" | "fixed" | "book" | "ui"
+      language: "", // e.g. "nl" or "en"; empty = book language fallback
+      stt: {
+        provider: "off", // "off" | "wyoming" | "openai"
+        baseUrl: "",
+        apiKey: "",
+        model: "whisper-large-v3-turbo",
+        language: "", // "" = auto-detect
+      },
+      tts: {
+        provider: "device", // "device" | "wyoming" | "openai"
+        baseUrl: "",
+        apiKey: "",
+        model: "tts-1",
+        voice: "",
+        voicesByLang: {}, // e.g. { nl: "nl_NL-rdh-medium", en: "en_US-lessac-medium" }
+        speed: 1.0,
+      },
+    },
   }
 }
 
@@ -75,10 +112,155 @@ function urlOrigin(url) {
   }
 }
 
+function normalizeLangCode(raw) {
+  const trimmed = String(raw ?? "").trim()
+  if (!trimmed) return ""
+  try {
+    return new Intl.Locale(trimmed.replace("_", "-")).language.toLowerCase()
+  } catch {
+    throw new HttpError(400, `invalid language code: "${trimmed}"`)
+  }
+}
+
+function normalizeVoiceEndpoint(provider, raw, fallback) {
+  const trimmed = String(raw ?? "").trim()
+  if (provider === "off" || provider === "device") return ""
+  if (!trimmed) return fallback ? normalizeVoiceEndpoint(provider, fallback, "") : ""
+  if (provider === "wyoming") {
+    return parseWyomingUrl(trimmed).normalized
+  }
+  return normalizeUrl(trimmed, fallback)
+}
+
+function normalizeVoicesByLang(input, base = {}) {
+  if (input === undefined) return { ...base }
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new HttpError(400, "voicesByLang must be an object mapping language codes to voice names")
+  }
+  const out = {}
+  for (const [rawLang, rawVoice] of Object.entries(input)) {
+    const voice = String(rawVoice ?? "").trim()
+    if (!voice) continue
+    const lang = normalizeLangCode(rawLang)
+    if (lang) out[lang] = voice
+  }
+  return out
+}
+
+function normalizeVoiceSection(input, base) {
+  const defaults = defaultAiSettings().voice
+  const prev = {
+    ...defaults,
+    ...(base || {}),
+    stt: { ...defaults.stt, ...(base?.stt || {}) },
+    tts: {
+      ...defaults.tts,
+      ...(base?.tts || {}),
+      voicesByLang: { ...(base?.tts?.voicesByLang || {}) },
+    },
+  }
+  if (!input || typeof input !== "object") return prev
+
+  const next = {
+    answerLanguage: prev.answerLanguage,
+    language: prev.language,
+    stt: { ...prev.stt },
+    tts: { ...prev.tts, voicesByLang: { ...prev.tts.voicesByLang } },
+  }
+
+  if (input.answerLanguage !== undefined) {
+    if (!VOICE_ANSWER_LANGUAGES.includes(input.answerLanguage)) {
+      throw new HttpError(400, `voice.answerLanguage must be one of: ${VOICE_ANSWER_LANGUAGES.join(", ")}`)
+    }
+    next.answerLanguage = input.answerLanguage
+  }
+
+  if (input.language !== undefined) {
+    next.language = normalizeLangCode(input.language)
+  }
+
+  if (input.stt && typeof input.stt === "object") {
+    const prevProvider = prev.stt.provider
+    const prevOrigin = urlOrigin(prev.stt.baseUrl)
+    if (input.stt.provider !== undefined) {
+      if (!STT_PROVIDERS.includes(input.stt.provider)) {
+        throw new HttpError(400, `voice.stt.provider must be one of: ${STT_PROVIDERS.join(", ")}`)
+      }
+      const changed = input.stt.provider !== next.stt.provider
+      next.stt.provider = input.stt.provider
+      if (changed && input.stt.baseUrl === undefined) {
+        next.stt.baseUrl = DEFAULT_VOICE_URLS.stt[next.stt.provider] || ""
+      }
+    }
+    if (input.stt.baseUrl !== undefined) {
+      next.stt.baseUrl = normalizeVoiceEndpoint(next.stt.provider, input.stt.baseUrl, "")
+    } else if (next.stt.provider !== "off" && next.stt.baseUrl) {
+      next.stt.baseUrl = normalizeVoiceEndpoint(next.stt.provider, next.stt.baseUrl, "")
+    } else if (next.stt.provider === "off") {
+      next.stt.baseUrl = ""
+    }
+
+    const targetChanged = next.stt.provider !== prevProvider || urlOrigin(next.stt.baseUrl) !== prevOrigin
+    if (typeof input.stt.apiKey === "string" && input.stt.apiKey.trim() !== "") {
+      next.stt.apiKey = input.stt.apiKey.trim()
+    } else if (input.stt.clearApiKey === true || targetChanged) {
+      next.stt.apiKey = ""
+    }
+
+    if (input.stt.model !== undefined) next.stt.model = String(input.stt.model ?? "").trim()
+    if (input.stt.language !== undefined) next.stt.language = normalizeLangCode(input.stt.language)
+  }
+
+  if (input.tts && typeof input.tts === "object") {
+    const prevProvider = prev.tts.provider
+    const prevOrigin = urlOrigin(prev.tts.baseUrl)
+    if (input.tts.provider !== undefined) {
+      if (!TTS_PROVIDERS.includes(input.tts.provider)) {
+        throw new HttpError(400, `voice.tts.provider must be one of: ${TTS_PROVIDERS.join(", ")}`)
+      }
+      const changed = input.tts.provider !== next.tts.provider
+      next.tts.provider = input.tts.provider
+      if (changed && input.tts.baseUrl === undefined) {
+        next.tts.baseUrl = DEFAULT_VOICE_URLS.tts[next.tts.provider] || ""
+      }
+    }
+    if (input.tts.baseUrl !== undefined) {
+      next.tts.baseUrl = normalizeVoiceEndpoint(next.tts.provider, input.tts.baseUrl, "")
+    } else if (next.tts.provider !== "device" && next.tts.baseUrl) {
+      next.tts.baseUrl = normalizeVoiceEndpoint(next.tts.provider, next.tts.baseUrl, "")
+    } else if (next.tts.provider === "device") {
+      next.tts.baseUrl = ""
+    }
+
+    const targetChanged = next.tts.provider !== prevProvider || urlOrigin(next.tts.baseUrl) !== prevOrigin
+    if (typeof input.tts.apiKey === "string" && input.tts.apiKey.trim() !== "") {
+      next.tts.apiKey = input.tts.apiKey.trim()
+    } else if (input.tts.clearApiKey === true || targetChanged) {
+      next.tts.apiKey = ""
+    }
+
+    if (input.tts.model !== undefined) next.tts.model = String(input.tts.model ?? "").trim()
+    if (input.tts.voice !== undefined) next.tts.voice = String(input.tts.voice ?? "").trim()
+    if (input.tts.voicesByLang !== undefined) {
+      next.tts.voicesByLang = normalizeVoicesByLang(input.tts.voicesByLang, prev.tts.voicesByLang)
+    }
+    if (input.tts.speed !== undefined) {
+      const speed = Number(input.tts.speed)
+      if (!Number.isFinite(speed) || speed < 0.5 || speed > 2.0) {
+        throw new HttpError(400, "voice.tts.speed must be between 0.5 and 2.0")
+      }
+      next.tts.speed = Math.round(speed * 100) / 100
+    }
+  }
+
+  return next
+}
+
 function normalizeSettings(input, base = defaultAiSettings()) {
   const next = {
     ...base,
     features: { ...base.features },
+    voice: normalizeVoiceSection(input.voice, base.voice),
   }
   const prevProvider = base.provider
   const prevOrigin = urlOrigin(base.baseUrl)
@@ -202,14 +384,32 @@ function maskKey(key) {
   return `••••${key.slice(-4)}`
 }
 
-/** Settings safe to return to the admin UI (never exposes the raw API key). */
+/** Settings safe to return to the admin UI (never exposes raw API keys). */
 export function publicAiSettings(s = settings) {
-  const { apiKey, ...rest } = s
+  const { apiKey, voice, ...rest } = s
+  const { apiKey: sttKey, ...sttRest } = voice?.stt || defaultAiSettings().voice.stt
+  const { apiKey: ttsKey, ...ttsRest } = voice?.tts || defaultAiSettings().voice.tts
   return {
     ...rest,
     hasApiKey: Boolean(apiKey),
     apiKeyHint: maskKey(apiKey),
     configured: isConfigured(s),
+    voice: {
+      answerLanguage: voice?.answerLanguage || "speech",
+      language: voice?.language || "",
+      stt: {
+        ...sttRest,
+        hasApiKey: Boolean(sttKey),
+        apiKeyHint: maskKey(sttKey),
+        configured: isSttConfigured(s),
+      },
+      tts: {
+        ...ttsRest,
+        hasApiKey: Boolean(ttsKey),
+        apiKeyHint: maskKey(ttsKey),
+        configured: isTtsConfigured(s),
+      },
+    },
   }
 }
 
@@ -219,6 +419,22 @@ export function isConfigured(s = settings) {
   // Local OpenAI-compatible servers (Ollama, LM Studio) don't always require an API key
   if (s.provider !== "openai" && !s.apiKey) return false
   return true
+}
+
+export function isSttConfigured(s = settings) {
+  const stt = s?.voice?.stt
+  if (!stt || stt.provider === "off") return false
+  if (stt.provider === "wyoming") return Boolean(stt.baseUrl)
+  if (stt.provider === "openai") return Boolean(stt.baseUrl && stt.model)
+  return false
+}
+
+export function isTtsConfigured(s = settings) {
+  const tts = s?.voice?.tts
+  if (!tts || tts.provider === "device") return false
+  if (tts.provider === "wyoming") return Boolean(tts.baseUrl)
+  if (tts.provider === "openai") return Boolean(tts.baseUrl)
+  return false
 }
 
 export function userCanUseAi(user, s = settings) {
@@ -232,6 +448,8 @@ export function aiStatusForUser(user, s = settings) {
   const configured = isConfigured(s)
   const allowed = userCanUseAi(user, s)
   const active = Boolean(s.enabled && configured && allowed)
+  const sttReady = active && s.features.ask && isSttConfigured(s)
+  const ttsReady = active && isTtsConfigured(s)
   return {
     enabled: Boolean(s.enabled),
     configured,
@@ -242,6 +460,13 @@ export function aiStatusForUser(user, s = settings) {
       xray: active && s.features.xray,
       ask: active && s.features.ask,
       recommend: active && s.features.recommend,
+    },
+    voice: {
+      stt: sttReady,
+      tts: ttsReady,
+      ttsProvider: ttsReady ? s.voice.tts.provider : "device",
+      answerLanguage: s.voice?.answerLanguage || "speech",
+      language: s.voice?.language || "",
     },
     recapAfterDays: s.recapAfterDays,
     allowNoEpubRecap: s.allowNoEpubRecap,
