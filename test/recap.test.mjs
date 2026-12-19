@@ -327,4 +327,39 @@ describe("Phase 2: chapter summarizer & spoiler-free Recap", () => {
     assert.equal(r2.previously, "From model-b")
     assert.equal(recapCalls, 3) // 1 empty + model-a + model-b
   })
+
+  it("reports chapter and writing steps through onStep during a sync recap", async () => {
+    const bookIndex = makeThreeChapterBook()
+    const book = { itemId: "book-steps", title: "The Happy Prince", author: "Oscar Wilde", duration: 3600 }
+    const steps = []
+    const deps = {
+      complete: async (req) =>
+        req.json
+          ? { text: JSON.stringify({ previously: "P.", whereYouLeftOff: "W." }), model: "m", usage: {} }
+          : { text: "Chapter summary.", model: "m", usage: {} },
+      recordUsage: async () => {},
+      checkBudget: () => ({ allowed: true }),
+      settings: { allowNoEpubRecap: false },
+    }
+    const res = await generateRecap(
+      { book, bookIndex, posInput: "sentence=c3-s1", user, onStep: (step, d = {}) => steps.push({ step, ...d }) },
+      deps,
+    )
+    assert.equal(res.status, "ready")
+    const chapterSteps = steps.filter((s) => s.step === "chapters")
+    assert.ok(chapterSteps.length > 0)
+    assert.equal(chapterSteps[0].done, 0)
+    assert.equal(chapterSteps.at(-1).done, chapterSteps.at(-1).total)
+    assert.equal(chapterSteps[0].total, 3)
+    assert.equal(steps.at(-1).step, "writing")
+
+    // Second time all chapters are cached: no chapter steps, straight to writing
+    clearRecapCaches()
+    steps.length = 0
+    await generateRecap(
+      { book, bookIndex, posInput: "sentence=c3-s1", user, onStep: (step, d = {}) => steps.push({ step, ...d }) },
+      deps,
+    )
+    assert.deepEqual(steps.map((s) => s.step), ["writing"])
+  })
 })

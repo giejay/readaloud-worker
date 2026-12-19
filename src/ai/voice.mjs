@@ -625,6 +625,7 @@ export async function handleVoiceAsk(
     user,
     wantAudio = true,
     signal,
+    onStep = () => {},
   },
   deps = {},
 ) {
@@ -637,6 +638,7 @@ export async function handleVoiceAsk(
 
   checkBudgetFn(user)
 
+  onStep("transcribing")
   const hintPrompt = await collectXrayHints(book, bookIndex, posInput)
   const stt = await transcribeFn({
     audioBuffer,
@@ -660,6 +662,7 @@ export async function handleVoiceAsk(
   })
 
   const history = getVoiceHistory(user, book.itemId, now)
+  onStep("thinking")
   const askResult = await answerAskFn({
     book,
     bookIndex,
@@ -681,6 +684,7 @@ export async function handleVoiceAsk(
   let ttsFallbackReason = null
   if (wantAudio && isTtsConfigured(settings)) {
     try {
+      onStep("speech")
       const speech = await synthesizeFn({ text: askResult.answer, language, settings, signal })
       audio = speech.audio
       audioContentType = speech.contentType
@@ -712,7 +716,7 @@ export async function handleVoiceAsk(
  * background prep and immediately returns a short spoken notice instead of stalling.
  */
 export async function handleVoiceRecap(
-  { book, bookIndex, posInput, length = "short", uiLanguage = "en", user, wantAudio = true, signal },
+  { book, bookIndex, posInput, length = "short", uiLanguage = "en", user, wantAudio = true, signal, onStep = () => {} },
   deps = {},
 ) {
   const settings = deps.settings ?? getAiSettings()
@@ -767,6 +771,7 @@ export async function handleVoiceRecap(
       prepare: "sync",
       user,
       signal,
+      onStep,
     })
     position = recap.position
     spoilerSafe = recap.spoilerSafe
@@ -779,6 +784,7 @@ export async function handleVoiceRecap(
   let ttsFallbackReason = null
   if (wantAudio && isTtsConfigured(settings)) {
     try {
+      onStep("speech")
       const speech = await synthesizeFn({ text: spokenText, language, settings, signal })
       audio = speech.audio
       audioContentType = speech.contentType

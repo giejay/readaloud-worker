@@ -235,7 +235,7 @@ function buildRecapPrompts({ book, length, format, langName, chapterSummaries, e
  * Otherwise returns `{ status: "ready", previously, whereYouLeftOff, spoilerSafe, ... }`.
  */
 export async function generateRecap(
-  { book, bookIndex, posInput, length = "short", format = "text", language = "en", prepare = "sync", user, signal },
+  { book, bookIndex, posInput, length = "short", format = "text", language = "en", prepare = "sync", user, signal, onStep },
   deps = {},
 ) {
   const completeFn = deps.complete ?? complete
@@ -319,11 +319,27 @@ export async function generateRecap(
     }
   }
 
+  // Progress counts only the chapters that still need a summary; cached ones pass instantly.
+  const missingIndexes = new Set(missing.map((c) => c.index))
   const summaries =
     missing.length === 0
       ? completedChapters.map((c) => cached.get(c.index))
       : await ensureChapterSummaries(
-          { itemId: book.itemId, bookTitle: book.title, bookIndex, chapters: completedChapters, user, signal },
+          {
+            itemId: book.itemId,
+            bookTitle: book.title,
+            bookIndex,
+            chapters: completedChapters,
+            user,
+            signal,
+            onProgress: onStep
+              ? ({ done }) => {
+                  const missingDone = completedChapters.slice(0, done).filter((c) => missingIndexes.has(c.index)).length
+                  const next = completedChapters.slice(done).find((c) => missingIndexes.has(c.index))
+                  onStep("chapters", { done: missingDone, total: missing.length, chapterTitle: next?.title || "" })
+                }
+              : undefined,
+          },
           deps,
         )
 
@@ -343,6 +359,7 @@ export async function generateRecap(
   }
 
   if (user) checkBudgetFn(user)
+  onStep?.("writing")
   const { system, userMsg } = buildRecapPrompts({
     book,
     length: normLength,

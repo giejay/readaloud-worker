@@ -38,6 +38,8 @@
 //   POST   /items/:id/ask                              explain, translate, define or ask about the book
 //   POST   /items/:id/voice/ask?pos=...                hands-free Voice Ask (audio -> answer / MP3)
 //   GET    /items/:id/voice/recap?pos=...              hands-free Voice Recap (recap -> MP3 / JSON)
+//          (both voice calls take an optional &progressId=<8-64 chars [A-Za-z0-9_-]>)
+//   GET    /voice/progress/:progressId                  which step that voice call is on
 //   POST   /recommend                                  "What next?" library recommendations
 
 import { readFileSync } from "node:fs"
@@ -64,6 +66,7 @@ import {
   transcribeAudio,
 } from "./ai/voice.mjs"
 import { clearXrayCaches, generateXray } from "./ai/xray.mjs"
+import { createProgressReporter, getProgress, isValidProgressId } from "./ai/progress.mjs"
 import { config } from "./config.mjs"
 import { cancel, enqueue, getJob, listJobs, loadJobs, publicJob, start } from "./jobs.mjs"
 import { finishSignIn, signInMethods, startSignIn } from "./sso.mjs"
@@ -432,64 +435,89 @@ async function handle(req, res) {
     return send(res, result.status === "preparing" ? 202 : 200, result)
   }
 
+  const progressMatch = /^\/voice\/progress\/([^/]+)$/.exec(path)
+  if (progressMatch && req.method === "GET") {
+    const id = decodeItemId(progressMatch[1])
+    if (!isValidProgressId(id)) throw new HttpError(400, "invalid progress id")
+    const progress = getProgress(id, user)
+    if (!progress) throw new HttpError(404, "unknown progress id")
+    return send(res, 200, progress)
+  }
+
   const voiceAskMatch = /^\/items\/([^/]+)\/voice\/ask$/.exec(path)
   if (voiceAskMatch && req.method === "POST") {
     requireAiAccess(user, "ask")
     const itemId = decodeItemId(voiceAskMatch[1])
-    const audioBuffer = await readBinary(req)
-    const { book, bookIndex } = await loadAiBook(itemId, token)
-    const accept = String(req.headers.accept ?? "").toLowerCase()
-    const wantAudio = accept.includes("audio/") || url.searchParams.get("audio") === "1"
-    const result = await handleVoiceAsk({
-      audioBuffer,
-      contentType: req.headers["content-type"] || "audio/wav",
-      book,
-      bookIndex,
-      posInput: queryPosition(url),
-      uiLanguage: resolveOutputLanguage(url.searchParams.get("lang"), req.headers["accept-language"]),
-      user,
-      wantAudio,
-      signal: requestAbortSignal(res),
-    })
-    if (wantAudio && result.audio) {
-      return sendBinary(res, 200, result.audio, result.audioContentType || "audio/mpeg", {
-        "X-Lectern-Transcript": encodeHeaderText(result.transcript, 1000),
-        "X-Lectern-Answer": encodeHeaderText(result.answer, 3000),
-        "X-Lectern-Language": result.language || "en",
-        "X-Lectern-Tts": result.ttsProvider || "wyoming",
+    const onStep = createProgressReporter(url.searchParams.get("progressId"), user)
+    try {
+      const audioBuffer = await readBinary(req)
+      const { book, bookIndex } = await loadAiBook(itemId, token)
+      const accept = String(req.headers.accept ?? "").toLowerCase()
+      const wantAudio = accept.includes("audio/") || url.searchParams.get("audio") === "1"
+      const result = await handleVoiceAsk({
+        audioBuffer,
+        contentType: req.headers["content-type"] || "audio/wav",
+        book,
+        bookIndex,
+        posInput: queryPosition(url),
+        uiLanguage: resolveOutputLanguage(url.searchParams.get("lang"), req.headers["accept-language"]),
+        user,
+        wantAudio,
+        signal: requestAbortSignal(res),
+        onStep,
       })
+      onStep("done")
+      if (wantAudio && result.audio) {
+        return sendBinary(res, 200, result.audio, result.audioContentType || "audio/mpeg", {
+          "X-Lectern-Transcript": encodeHeaderText(result.transcript, 1000),
+          "X-Lectern-Answer": encodeHeaderText(result.answer, 3000),
+          "X-Lectern-Language": result.language || "en",
+          "X-Lectern-Tts": result.ttsProvider || "wyoming",
+        })
+      }
+      const { audio, audioContentType, ...jsonResult } = result
+      return send(res, 200, jsonResult)
+    } catch (err) {
+      onStep("error")
+      throw err
     }
-    const { audio, audioContentType, ...jsonResult } = result
-    return send(res, 200, jsonResult)
   }
 
   const voiceRecapMatch = /^\/items\/([^/]+)\/voice\/recap$/.exec(path)
   if (voiceRecapMatch && req.method === "GET") {
     requireAiAccess(user, "recap")
     const itemId = decodeItemId(voiceRecapMatch[1])
-    const { book, bookIndex } = await loadAiBook(itemId, token)
-    const accept = String(req.headers.accept ?? "").toLowerCase()
-    const wantAudio = accept.includes("audio/") || url.searchParams.get("audio") === "1"
-    const result = await handleVoiceRecap({
-      book,
-      bookIndex,
-      posInput: queryPosition(url),
-      length: url.searchParams.get("length") || "short",
-      uiLanguage: resolveOutputLanguage(url.searchParams.get("lang"), req.headers["accept-language"]),
-      user,
-      wantAudio,
-      signal: requestAbortSignal(res),
-    })
-    if (wantAudio && result.audio) {
-      return sendBinary(res, 200, result.audio, result.audioContentType || "audio/mpeg", {
-        "X-Lectern-Status": result.status,
-        "X-Lectern-Answer": encodeHeaderText(result.text, 3000),
-        "X-Lectern-Language": result.language || "en",
-        "X-Lectern-Tts": result.ttsProvider || "wyoming",
+    const onStep = createProgressReporter(url.searchParams.get("progressId"), user)
+    try {
+      const { book, bookIndex } = await loadAiBook(itemId, token)
+      const accept = String(req.headers.accept ?? "").toLowerCase()
+      const wantAudio = accept.includes("audio/") || url.searchParams.get("audio") === "1"
+      const result = await handleVoiceRecap({
+        book,
+        bookIndex,
+        posInput: queryPosition(url),
+        length: url.searchParams.get("length") || "short",
+        uiLanguage: resolveOutputLanguage(url.searchParams.get("lang"), req.headers["accept-language"]),
+        user,
+        wantAudio,
+        signal: requestAbortSignal(res),
+        onStep,
       })
+      onStep("done")
+      if (wantAudio && result.audio) {
+        return sendBinary(res, 200, result.audio, result.audioContentType || "audio/mpeg", {
+          "X-Lectern-Status": result.status,
+          "X-Lectern-Answer": encodeHeaderText(result.text, 3000),
+          "X-Lectern-Language": result.language || "en",
+          "X-Lectern-Tts": result.ttsProvider || "wyoming",
+        })
+      }
+      const { audio, audioContentType, ...jsonResult } = result
+      return send(res, 200, jsonResult)
+    } catch (err) {
+      onStep("error")
+      throw err
     }
-    const { audio, audioContentType, ...jsonResult } = result
-    return send(res, 200, jsonResult)
   }
 
   const askMatch = /^\/items\/([^/]+)\/ask$/.exec(path)
