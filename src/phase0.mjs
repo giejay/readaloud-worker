@@ -309,7 +309,7 @@ items.sort((a, b) => a.start - b.start)
 
 const sync = {
   version: 1,
-  generator: `readaloud-worker phase0 (Storyteller align 0.2.18, ${args.aligner === "ctc" ? `ctc ${args["ctc-model"]}` : "whisper"})`,
+  generator: `lectern-server phase0 (Storyteller align 0.2.18, ${args.aligner === "ctc" ? `ctc ${args["ctc-model"]}` : "whisper"})`,
   language: args.language,
   textRef: "id",
   audio: [{ file: basename(args.audio), duration: totalDuration }],

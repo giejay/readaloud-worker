@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Read-along queue</title>
+<title>Lectern</title>
 <style>
   :root {
     --bg: #1b1b1b; --card: #232323; --line: #333; --text: #e8e6e1; --muted: #9a978f;
@@ -880,7 +880,7 @@ async function renderLogin(message) {
     : ""
   $app.innerHTML = `
     <form id="login">
-      <h1>Read-along queue</h1>
+      <h1>Lectern</h1>
       <div class="muted">Sign in with your Audiobookshelf account.</div>
       ${sso}${password}
       ${message ? `<div class="error">${esc(message)}</div>` : ""}
@@ -959,7 +959,7 @@ function render() {
 
   $app.innerHTML = `
     <header>
-      <h1>Read-along queue</h1>
+      <h1>Lectern</h1>
       ${data.canEdit ? `<div class="tabs"><button class="tab ${view === "queue" ? "on" : ""}" data-tab="queue">Queue</button><button class="tab ${view === "ai" ? "on" : ""}" data-tab="ai">Settings → AI</button></div>` : ""}
       ${view === "queue" ? `<span class="muted">${esc(status)}</span>` : ""}
       ${view === "queue" && data.canEdit && data.watching ? `<button data-act="scan" ${busy || data.scanning ? "disabled" : ""}>Check now</button>` : ""}

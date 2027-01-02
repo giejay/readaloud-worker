@@ -1,5 +1,5 @@
 {
-  "name": "readaloud-worker",
+  "name": "lectern-server",
   "version": "0.0.1",
   "private": true,
   "description": "Builds read-along sync maps for Audiobookshelf using Storyteller's alignment library",

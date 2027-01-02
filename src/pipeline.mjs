@@ -333,7 +333,7 @@ export async function buildReadaloud(opts) {
   }
   const sync = {
     version: SYNC_VERSION,
-    generator: `readaloud-worker (Storyteller align, ctc ${model})`,
+    generator: `lectern-server (Storyteller align, ctc ${model})`,
     createdAt: new Date().toISOString(),
     language: locale.toString(),
     textRef: "id",

@@ -1,27 +1,35 @@
-# readaloud-worker
+# lectern-server
 
-Read along in [Audiobookshelf](https://www.audiobookshelf.org/): the ebook
-highlights each sentence while the audiobook plays, and the page turns with
-the narrator.
+The server part of **Lectern**: read along in
+[Audiobookshelf](https://www.audiobookshelf.org/). The ebook highlights each
+sentence while the audiobook plays, and the page turns with the narrator.
 
 <p>
-  <img src="docs/images/reader.png" width="250" alt="The reader highlights the sentence being narrated">
-  <img src="docs/images/reader-menu.png" width="250" alt="The reader menu with the button to go back to where the audio was">
-  <img src="docs/images/book.png" width="250" alt="A book with a read-along: the Read along button">
+  <img src="docs/images/reader.png" width="230" alt="The reader highlights the sentence being narrated">
+  <img src="docs/images/reader-menu.png" width="230" alt="The reader with its full bars open">
+  <img src="docs/images/recap.png" width="230" alt="A spoiler-free recap of the book so far">
 </p>
+
+*The screenshots show public-domain books with home-made covers. The recap text
+is an example.*
 
 Two parts work together:
 
-- **This worker**, a Docker container next to Audiobookshelf. For each book
+- **This server**, a Docker container next to Audiobookshelf. For each book
   that has both an EPUB and audio, it matches the text to the audio and writes
   `<book>.readaloud.epub` into the book's folder. That file is the original
   EPUB with an id on each sentence, plus `readaloud/sync.json` with each
   sentence's start and end time. Audiobookshelf itself needs no changes: it
-  sees the file as one more ebook.
-- **The Audiobookshelf Android app, with read-along added**:
-  [giejay/audiobookshelf-app](https://github.com/giejay/audiobookshelf-app),
-  branch `readalong`. It plays the audiobook and shows the ebook with the
+  sees the file as one more ebook. It can also run an optional
+  [AI companion](#the-ai-companion).
+- **The Lectern app for Android**,
+  [giejay/lectern-app](https://github.com/giejay/lectern-app), a fork of the
+  Audiobookshelf app. It plays the audiobook and shows the ebook with the
   current sentence highlighted.
+
+This is a hobby project and not made or supported by the Audiobookshelf team.
+It was called `readaloud-worker` before; see
+[Coming from readaloud-worker](#coming-from-readaloud-worker).
 
 The matching uses Storyteller's CTC aligner (`@storyteller/align`), which
 compares the audio directly to the text, with no transcription step. On 6
@@ -61,9 +69,9 @@ from [docker-compose.example.yml](docker-compose.example.yml):
 
 ```yaml
 services:
-  readaloud-worker:
-    image: ghcr.io/giejay/readaloud-worker:latest
-    container_name: readaloud-worker
+  lectern-server:
+    image: ghcr.io/giejay/lectern-server:latest
+    container_name: lectern-server
     restart: unless-stopped
     ports:
       - "8090:8090"
@@ -87,7 +95,7 @@ paths differ, tell the worker with `PATH_MAP`, for example
 Then start it:
 
 ```sh
-docker compose up -d readaloud-worker
+docker compose up -d lectern-server
 ```
 
 Open `http://<your server>:8090/health`. It should answer `{"ok":true,…}`.
@@ -112,30 +120,24 @@ The page offers the same sign-in as your Audiobookshelf:
 
 ### 5. Install the app on your phone
 
-There is no store release. GitHub builds the APK:
+1. On your phone, open the
+   [latest Lectern release](https://github.com/giejay/lectern-app/releases/latest)
+   and download the `lectern-….apk` file.
+2. Open the downloaded file. The first time, Android asks whether your browser
+   may install apps: allow it, go back, and tap **Install**.
+3. Open Lectern and log in to your Audiobookshelf server as usual.
 
-1. Open the [Build APK runs](https://github.com/giejay/audiobookshelf-app/actions/workflows/build-apk.yml)
-   and click the newest run with a green check on `readalong`, for example
-   [this one](https://github.com/giejay/audiobookshelf-app/actions/runs/47422997268).
-2. At the bottom, under **Artifacts**, download the APK. You need to be signed
-   in to GitHub to download it. The download is a zip with the APK inside.
-3. Copy the APK to the phone and open it. Android asks to allow installing
-   apps from your browser or file manager the first time.
-
-Every build is signed with the same key, so a newer APK installs over an
-older one and keeps your settings. It does not install over the Audiobookshelf
-app from the Play Store, which is signed by its makers: uninstall that one
-first, and log in again afterwards. Downloads made in the old app are lost.
-
-Log in to your Audiobookshelf server in the app as usual.
+Lectern installs next to the official Audiobookshelf app, so you don't have to
+remove that one. To update, install a newer APK over the old one; you keep your
+login and downloads.
 
 ### 6. Tell the app where the worker is
 
-In the app, open the menu, **Settings**, and scroll to **Read-along**. Enter
+In the app, open the menu, **Settings**, and scroll to **Lectern**. Enter
 the worker's address, for example `http://192.168.1.10:8090`, and tap
 **Save and test**.
 
-<img src="docs/images/settings.png" width="400" alt="The Read-along server setting in the app">
+<img src="docs/images/settings.png" width="400" alt="The Lectern server setting in the app">
 
 The phone must be able to reach that address. At home that is the server's
 local address; away from home, the worker needs to be reachable the same way
@@ -144,34 +146,68 @@ a read-along that is already built needs no worker at all.
 
 ### 7. Read along
 
-Open a book. When its read-along is ready, the book shows **Read along**.
-Tap it: the audio starts and the ebook follows.
+Open a book. When its read-along is ready, the **Read** button shows a small
+sound wave. Tap it, then press play: the ebook follows the audio.
 
 <p>
   <img src="docs/images/building.png" width="250" alt="A read-along being built, with its progress">
-  <img src="docs/images/book.png" width="250" alt="The Read along button once it is built">
+  <img src="docs/images/book.png" width="250" alt="The Read button once it is built">
 </p>
 
-When there is no read-along yet, the book shows **Create read-along** instead.
-Tap it to queue a build; the progress shows on the book, and you can leave the
-page meanwhile. Books you are listening to are queued on their own by the
-watcher, so usually the read-along is already there. The ↻ button next to
-Read along builds it again, for example after replacing the EPUB.
+When there is no read-along yet, tap **⋮** and choose **Create read-along**. The
+progress shows on the book, and you can leave the page meanwhile. Books you are
+listening to are queued on their own by the watcher, so usually the read-along
+is already there. **Rebuild read-along** in the same menu builds it again, for
+example after replacing the EPUB.
 
 In the reader:
 
 - **Tap the left third** of the page for the previous page, **the right part**
   for the next page. Swiping and the volume keys work too.
-- **Tap the top or bottom** for the menu, with the contents, the reader
-  settings and the player. The player stays hidden while you read.
+- **Tap the top or the bottom quarter** for the full bars, with the contents,
+  the reader settings and the chapter slider. Pages don't turn while they are
+  open; tap the page to close them.
 - **Turning a page pauses the audio** and moves it to the first sentence on
-  the new page, so pressing play continues from what you see. The menu then
-  shows a button with the time you were at, ⟲ 1:00 in the screenshot, to go
-  back there and carry on.
-- **Press and hold a sentence** to play from that sentence.
+  the new page, so pressing play continues from what you see. A yellow button
+  then takes you back to where you were listening.
+- **Press and hold a sentence** to play from there, copy it or highlight it.
 
 The read-along is the book's main ebook, so **downloading the book** in the
 app also downloads the read-along, and reading along works offline.
+
+## The AI companion
+
+Lectern can also answer questions about the book you are in. It is off until an
+admin sets it up: open the queue page, go to **Settings → AI**, choose a
+provider and a model, tick **Enable Lectern AI companion features** and save.
+
+- **Recap**: the story so far, and where you left off.
+- **X-Ray**: the people, places and terms you have met.
+- **Ask**: explain, translate or define a passage, or ask your own question.
+- **What next?**: what to read next from your own library.
+- **Voice**: ask by talking, also in Android Auto. This needs a speech-to-text
+  service, for example Wyoming Whisper (see
+  [docker-compose.example.yml](docker-compose.example.yml)).
+
+Recap, X-Ray and Ask are given only the text before your position, to avoid
+spoilers. Like all AI text, they can still contain mistakes.
+
+It works with OpenAI-compatible services, Anthropic and Google Gemini. **Book
+excerpts and chapter summaries are sent to the provider you choose**, and it may
+charge you for them. To keep everything at home, use a local model through
+Ollama or LM Studio. You can set a daily token limit per user.
+
+## Coming from readaloud-worker
+
+Only the name changed. The old image, `ghcr.io/giejay/readaloud-worker`, gets
+no more updates, so:
+
+1. In your compose file, change the image to
+   `ghcr.io/giejay/lectern-server:latest`. You can keep your service name,
+   container name, settings and volumes.
+2. Run `docker compose pull` and `docker compose up -d`.
+
+Read-alongs you already built keep working.
 
 ## Signing in with SSO
 
@@ -182,10 +218,10 @@ Audiobookshelf, and Audiobookshelf sends you on to the worker. Audiobookshelf
 only does that for addresses on its list, so:
 
 1. Give the worker an address **without a port number**, through your reverse
-   proxy, for example `https://readaloud.example.com`. Audiobookshelf refuses
+   proxy, for example `https://lectern.example.com`. Audiobookshelf refuses
    list entries with a port, such as `http://192.168.1.10:8090`.
 2. In Audiobookshelf, open **Settings > Authentication**, and add
-   `https://readaloud.example.com/auth/openid/done` to **Allowed Mobile
+   `https://lectern.example.com/auth/openid/done` to **Allowed Mobile
    Redirect URIs**. Keep `audiobookshelf://oauth` there for the app. Don't use
    `*`: it lets any site receive your sign-in.
 3. If the worker reaches Audiobookshelf at an internal address (`ABS_URL`),

@@ -3,9 +3,9 @@
 # "<book>.readaloud.epub" next to each book.
 
 services:
-  readaloud-worker:
-    image: ghcr.io/giejay/readaloud-worker:latest   # or build: . to build it yourself
-    container_name: readaloud-worker
+  lectern-server:
+    image: ghcr.io/giejay/lectern-server:latest   # or build: . to build it yourself
+    container_name: lectern-server
     restart: unless-stopped
     ports:
       - "8090:8090"

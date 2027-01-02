@@ -609,7 +609,7 @@ createServer((req, res) => {
     send(res, status, { error: error.message })
   })
 }).listen(config.port, () => {
-  console.log(`readaloud-worker listening on :${config.port}`)
+  console.log(`lectern-server listening on :${config.port}`)
   if (!config.absUrl) console.warn("ABS_URL is not set; every request will fail")
   if (config.pathMap.length === 0) console.warn("PATH_MAP is empty; Audiobookshelf paths are used as-is")
 })
